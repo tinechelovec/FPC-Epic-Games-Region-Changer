@@ -3722,11 +3722,17 @@ def _tg_send(chat_id, text: str, reply_markup=None) -> None:
             logger.warning(f"[{NAME}] TG send error: {e}")
 
 def _tg_edit(chat_id, message_id, text: str, reply_markup=None) -> None:
-    if not bot_instance or not chat_id or not message_id:
+    if not bot_instance or not chat_id:
+        return
+    if not message_id:
+        _tg_send(chat_id, text, reply_markup)
         return
     try:
         bot_instance.edit_message_text(text, int(chat_id), int(message_id), parse_mode='HTML', reply_markup=reply_markup, disable_web_page_preview=True)
-    except Exception:
+    except Exception as e:
+        if "message is not modified" in str(e).lower():
+            return
+        logger.debug(f"[{NAME}] TG edit fallback to send: {e}")
         _tg_send(chat_id, text, reply_markup)
 
 def _notify_tg(text: str, ntype: str = "order") -> None:
@@ -4179,7 +4185,7 @@ def _open_lot_card(chat_id, lot_id: str, message_id=None):
         _tg_send(chat_id, f"⚠️ Лот #{lot_id} не найден.")
         _open_lots_menu(chat_id, message_id)
         return
-    title = lot.get("title", f"Лот {lot_id}")
+    title = html.escape(str(lot.get("title", f"Лот {lot_id}")))
     enabled = lot.get("enabled", True)
     country = lot.get("country", "TR")
     proxies = lot.get("proxies", [])
@@ -4383,19 +4389,22 @@ def _handle_auto_lots_epic(chat_id, message_id=None):
     threading.Thread(target=_worker, daemon=True).start()
 
 def _start_lot_wizard(chat_id, message_id=None):
-    _waiting[chat_id] = {"action": "wiz_step1_id", "prompt_id": message_id}
+    cid = int(chat_id)
+    _waiting[cid] = {"action": "wiz_step1_id", "prompt_id": message_id}
     text = (
         "➕ <b>Добавление лота · Шаг 1 из 3</b>\n\n"
-        "Введите числовой ID лота FunPay (например: <code>12345678</code>):"
+        "Введите числовой ID лота FunPay (например: <code>12345678</code>) или ссылку на лот:"
     )
-    _tg_edit(chat_id, message_id, text, _make_kb([[("❌ Отмена", "erc_lots_menu")]]))
+    _tg_edit(cid, message_id, text, _make_kb([[("❌ Отмена", "erc_lots_menu")]]))
 
 def _lot_wizard_ask_country(chat_id, lot_id: str, title: str, message_id=None):
-    _waiting[chat_id] = {"action": "wiz_step2_country", "lot_id": lot_id, "title": title, "prompt_id": message_id}
+    cid = int(chat_id)
+    _waiting[cid] = {"action": "wiz_step2_country", "lot_id": lot_id, "title": title, "prompt_id": message_id}
+    safe_title = html.escape(str(title or f"Лот #{lot_id}"))
     text = (
         f"🌍 <b>Добавление лота · Шаг 2 из 3</b>\n\n"
-        f"Лот: <code>{lot_id}</code>\n"
-        f"Название: <i>{title}</i>\n\n"
+        f"Лот: <code>{html.escape(str(lot_id))}</code>\n"
+        f"Название: <i>{safe_title}</i>\n\n"
         "Выберите целевую страну или отправьте её 2-буквенный код текстом (например: <code>TR</code>):"
     )
     rows = [
@@ -4404,20 +4413,22 @@ def _lot_wizard_ask_country(chat_id, lot_id: str, title: str, message_id=None):
         [("🇦🇷 Аргентина", "erc_wiz_cc:AR"), ("🇧🇷 Бразилия", "erc_wiz_cc:BR")],
         [("❌ Отмена", "erc_lots_menu")],
     ]
-    _tg_edit(chat_id, message_id, text, _make_kb(rows))
+    _tg_edit(cid, message_id, text, _make_kb(rows))
 
 def _lot_wizard_ask_proxy(chat_id, lot_id: str, title: str, cc: str, message_id=None):
-    _waiting[chat_id] = {"action": "wiz_step3_proxy", "lot_id": lot_id, "title": title, "country": cc, "prompt_id": message_id}
+    cid = int(chat_id)
+    _waiting[cid] = {"action": "wiz_step3_proxy", "lot_id": lot_id, "title": title, "country": cc, "prompt_id": message_id}
     text = (
         f"🌐 <b>Добавление лота · Шаг 3 из 3</b>\n\n"
-        f"Лот: <code>{lot_id}</code> | Страна: <b>{_country_display(cc)}</b>\n\n"
+        f"Лот: <code>{html.escape(str(lot_id))}</code> | Страна: <b>{_country_display(cc)}</b>\n\n"
         f"Отправьте список прокси текстом (каждый с новой строки) или загрузите файл <code>.txt</code>:\n\n"
         "<b>Форматы:</b>\n"
         "• <code>ip:port</code>\n"
         "• <code>ip:port:login:password</code>\n"
-        "• <code>http://login:password@ip:port</code>"
+        "• <code>http://login:password@ip:port</code>\n"
+        "• <code>socks5://login:password@ip:port</code>"
     )
-    _tg_edit(chat_id, message_id, text, _make_kb([[("❌ Отмена", "erc_lots_menu")]]))
+    _tg_edit(cid, message_id, text, _make_kb([[("❌ Отмена", "erc_lots_menu")]]))
 
 def _test_lot_proxies_worker(chat_id, lot_id: str, message_id=None):
     cfg = _load_config()
@@ -4467,6 +4478,18 @@ def _test_lot_proxies_worker(chat_id, lot_id: str, message_id=None):
     _tg_edit(chat_id, message_id, res_text, _make_kb([[("🔄 Проверить снова", f"erc_lot_test_px:{lot_id}"), ("◀️ Назад к лоту", f"erc_lot_px_menu:{lot_id}")]]))
 
 def _cb_router(call):
+    try:
+        _cb_router_inner(call)
+    except Exception as e:
+        logger.exception(f"[{NAME}] Ошибка в _cb_router ({getattr(call, 'data', '')}): {e}")
+        try:
+            cid = getattr(getattr(getattr(call, 'message', None), 'chat', None), 'id', None)
+            if cid:
+                _tg_send(cid, f"❌ Ошибка обработки кнопки: <code>{html.escape(str(e)[:200])}</code>")
+        except Exception:
+            pass
+
+def _cb_router_inner(call):
     chat_id = getattr(getattr(getattr(call, 'message', None), 'chat', None), 'id', None)
     mid = getattr(getattr(call, 'message', None), 'message_id', None)
     data = str(getattr(call, 'data', '') or '')
@@ -4477,6 +4500,8 @@ def _cb_router(call):
         except Exception:
             pass
         return
+
+    chat_id = int(chat_id)
 
     try:
         bot_instance.answer_callback_query(call.id)
@@ -4576,8 +4601,11 @@ def _cb_router(call):
     elif data.startswith("erc_wiz_cc:"):
         cc = data.split(":", 1)[1].upper()
         st = _waiting.get(chat_id) or {}
-        lid = st.get("lot_id", "")
-        title = st.get("title", f"Лот {lid}")
+        lid = str(st.get("lot_id") or "").strip()
+        if not lid:
+            _start_lot_wizard(chat_id, mid)
+            return
+        title = st.get("title", f"Лот #{lid}")
         _lot_wizard_ask_proxy(chat_id, lid, title, cc, mid)
     elif data == "erc_stats":
         _open_stats(chat_id, mid)
@@ -4758,8 +4786,25 @@ def _cb_router(call):
         _open_lots_menu(chat_id, mid, None)
 
 def _handle_waiting_message(message):
-    cid = getattr(getattr(message, 'chat', None), 'id', None)
-    if not cid or cid not in _waiting:
+    try:
+        _handle_waiting_message_inner(message)
+    except Exception as e:
+        logger.exception(f"[{NAME}] Ошибка в _handle_waiting_message: {e}")
+        try:
+            cid = getattr(getattr(message, 'chat', None), 'id', None)
+            if cid:
+                _tg_send(cid, f"❌ Ошибка обработки сообщения: <code>{html.escape(str(e)[:200])}</code>")
+        except Exception:
+            pass
+
+def _handle_waiting_message_inner(message):
+    raw_cid = getattr(getattr(message, 'chat', None), 'id', None)
+    if raw_cid is None:
+        return
+    cid = int(raw_cid)
+    if cid not in _waiting:
+        return
+    if not _is_authorized(getattr(getattr(message, 'from_user', None), 'id', None)):
         return
     state = _waiting.pop(cid, {})
     action = state.get("action")
@@ -4864,8 +4909,16 @@ def _handle_waiting_message(message):
         try:
             if cardinal_instance and getattr(cardinal_instance, 'account', None):
                 lf = cardinal_instance.account.get_lot_fields(int(lot_id))
-                if lf and getattr(lf, 'description', None):
-                    title = lf.description
+                if lf:
+                    cand = (
+                        getattr(lf, 'title_ru', None)
+                        or getattr(lf, 'title_en', None)
+                        or getattr(lf, 'description', None)
+                        or ""
+                    )
+                    cand = str(cand).strip().splitlines()[0].strip() if str(cand).strip() else ""
+                    if cand:
+                        title = cand[:120]
         except Exception:
             pass
         _lot_wizard_ask_country(cid, lot_id, title)
@@ -4874,8 +4927,11 @@ def _handle_waiting_message(message):
     if action == "wiz_step2_country":
         cc = re.sub(r'[^A-Za-z]', '', raw_text).upper()
         if len(cc) == 2:
-            lid = state.get("lot_id", "")
-            title = state.get("title", f"Лот {lid}")
+            lid = str(state.get("lot_id") or "").strip()
+            if not lid:
+                _start_lot_wizard(cid)
+                return
+            title = state.get("title", f"Лот #{lid}")
             _lot_wizard_ask_proxy(cid, lid, title, cc)
         else:
             _tg_send(cid, "⚠️ Код страны должен состоять ровно из 2 букв (например TR, KZ, UA). Попробуйте ещё раз:")
@@ -4883,13 +4939,16 @@ def _handle_waiting_message(message):
         return
 
     if action == "wiz_step3_proxy":
+        lid = str(state.get("lot_id") or "").strip()
+        if not lid:
+            _tg_send(cid, "⚠️ Сессия добавления лота устарела. Нажмите «➕ Добавить вручную» ещё раз.", _make_kb([[("⭐ К списку лотов", "erc_lots_menu")]]))
+            return
         new_p = parse_proxies(raw_text)
         if not new_p:
             _tg_send(cid, "⚠️ Не удалось распознать прокси. Отправьте список в формате <code>ip:port</code> или <code>ip:port:user:pass</code>:")
             _waiting[cid] = state
             return
-        lid = state.get("lot_id", "")
-        title = state.get("title", f"Лот #{lid}")
+        title = str(state.get("title") or f"Лот #{lid}")
         cc = state.get("country", "TR")
         lots = _get_lots_dict(cfg)
         lots[lid] = {
@@ -4902,9 +4961,9 @@ def _handle_waiting_message(message):
         cfg["lots"] = lots
         _save_config(cfg)
         msg = (
-            f"✅ <b>Лот #{lid} успешно настроен и добавлен!</b>\n\n"
-            f"• Название: <i>{title}</i>\n"
-            f"• Целевая страна: <b>{_country_display(cc)}</b> (<code>{cc}</code>)\n"
+            f"✅ <b>Лот #{html.escape(lid)} успешно настроен и добавлен!</b>\n\n"
+            f"• Название: <i>{html.escape(title)}</i>\n"
+            f"• Целевая страна: <b>{_country_display(cc)}</b> (<code>{html.escape(str(cc))}</code>)\n"
             f"• Привязано прокси: <b>{len(new_p)} шт.</b>\n"
             f"• Состояние: <b>🟢 Включён</b>"
         )
@@ -4997,30 +5056,38 @@ def init_cardinal(cardinal, *args):
                 _cb_router,
                 func=lambda call: isinstance(getattr(call, 'data', None), str) and call.data.startswith('erc_')
             )
-        except Exception:
-            pass
+            if hasattr(bot_obj, 'callback_query_handlers') and isinstance(bot_obj.callback_query_handlers, list) and bot_obj.callback_query_handlers:
+                h_cb = bot_obj.callback_query_handlers.pop()
+                bot_obj.callback_query_handlers.insert(0, h_cb)
+        except Exception as e:
+            logger.warning(f"[{NAME}] Ошибка регистрации callback handler: {e}")
 
         def _cmd_erc(message):
             cid = getattr(getattr(message, 'chat', None), 'id', None)
             if cid and _is_authorized(getattr(getattr(message, 'from_user', None), 'id', None)):
-                _open_home(cid)
+                _open_home(int(cid))
 
         try:
             bot_obj.register_message_handler(_cmd_erc, commands=['erc', 'erc_menu'])
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"[{NAME}] Ошибка регистрации команды /erc: {e}")
 
         def _msg_predicate(message):
             cid = getattr(getattr(message, 'chat', None), 'id', None)
-            return bool(cid and cid in _waiting)
+            if cid is None:
+                return False
+            try:
+                return int(cid) in _waiting
+            except Exception:
+                return cid in _waiting
 
         try:
             bot_obj.register_message_handler(_handle_waiting_message, func=_msg_predicate, content_types=['text', 'document'])
             if hasattr(bot_obj, 'message_handlers') and isinstance(bot_obj.message_handlers, list) and bot_obj.message_handlers:
                 h = bot_obj.message_handlers.pop()
                 bot_obj.message_handlers.insert(0, h)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"[{NAME}] Ошибка регистрации waiting message handler: {e}")
 
     logger.info(f"[{NAME}] Плагин инициализирован (v{VERSION})")
 
