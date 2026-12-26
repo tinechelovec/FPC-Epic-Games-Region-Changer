@@ -6,5 +6,5 @@
 - [Инструкция по плагину](https://teletype.in/@tinechelovec/Epic-Games-Region-Changer) 
 - [Telegram Chat](https://t.me/dev_thc_chat)    
 - [Telegram Channel](https://t.me/by_thc)    
-- [Issues](https://github.com/tinechelovec/FPC-Steam-Region-Changer/issues)    
+- [Issues](https://github.com/tinechelovec/FPC-Epic-Games-Region-Changer/issues)    
 - [Telegram](https://t.me/tinechelovec)
