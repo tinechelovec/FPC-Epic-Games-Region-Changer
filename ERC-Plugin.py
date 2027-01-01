@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -11,6 +14,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -25,13 +29,15 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Mapping, Optional
 from urllib.parse import quote, urlsplit
 
+_PLAYWRIGHT_PIP_SPEC = "playwright>=1.48.0,<2.0.0"
+
 _REQUIRED_PACKAGES = [
     ("aiohttp", "aiohttp"),
     ("aiohttp_socks", "aiohttp_socks"),
     ("requests", "requests"),
     ("socks", "PySocks"),
     ("colorama", "colorama"),
-    ("playwright", "playwright"),
+    ("playwright", _PLAYWRIGHT_PIP_SPEC),
 ]
 _missing_pkgs = []
 for _mod, _pkg in _REQUIRED_PACKAGES:
@@ -98,6 +104,10 @@ STORAGE_DIR = os.path.join(BASE_DIR, "storage", "plugins", "erc_plugin")
 PLUGIN_LOG_DIR = STORAGE_DIR
 PLUGIN_LOG_FILE = os.path.join(PLUGIN_LOG_DIR, "erc_plugin.log")
 _PLAYWRIGHT_READY_MARKER = os.path.join(STORAGE_DIR, "playwright_chromium_ready.json")
+_PLAYWRIGHT_PROBE_GUARD_FILE = os.path.join(STORAGE_DIR, "playwright_probe_guard.json")
+_MAX_AUTO_REINSTALL_ATTEMPTS = 2
+_AUTO_REINSTALL_COOLDOWN_SEC = 180.0
+_MAX_RUNTIME_LAUNCH_FAILURES_BEFORE_BLOCK = 3
 _playwright_setup_lock = threading.Lock()
 _playwright_state_lock = threading.Lock()
 _playwright_state: dict[str, Any] = {
@@ -105,22 +115,330 @@ _playwright_state: dict[str, Any] = {
     "checking": False,
     "ready": False,
     "error": "",
+    "error_code": "",
     "launcher": "",
+    "chromium_version": "",
+    "executable_path": "",
+    "verified_strategy": None,
+    "sandbox_disabled": False,
+    "portable_libs": False,
     "checked_at": 0.0,
+    "reinstall_attempts": 0,
+    "last_reinstall_ts": 0.0,
+    "runtime_launch_failures": 0,
 }
-_CHROMIUM_LAUNCH_ARGS = [
+_CHROMIUM_BASE_LAUNCH_ARGS = [
     "--disable-blink-features=AutomationControlled",
-    "--no-sandbox",
-    "--disable-setuid-sandbox",
     "--disable-dev-shm-usage",
     "--disable-gpu",
-    "--disable-infobars",
+    "--disable-software-rasterizer",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--metrics-recording-only",
+    "--no-first-run",
+    "--mute-audio",
+    "--renderer-process-limit=1",
     "--window-size=1280,800",
 ]
+_CHROMIUM_LAUNCH_ARGS = list(_CHROMIUM_BASE_LAUNCH_ARGS)
 _ANSI_STRIP_RE = re.compile(r"(\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]))")
 
 _PLAYWRIGHT_LOCAL_BROWSERS_DIR = os.path.join(STORAGE_DIR, "ms-playwright")
 _PLAYWRIGHT_LINUX_LIBS_DIR = os.path.join(STORAGE_DIR, "linux_libs")
+
+def _is_running_in_container() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+            return True
+    except Exception:
+        pass
+    try:
+        cg = Path("/proc/1/cgroup")
+        if cg.is_file():
+            txt = cg.read_text(encoding="utf-8", errors="ignore").lower()
+            if any(tok in txt for tok in ("docker", "kubepods", "containerd", "lxc", "podman", "pterodactyl", "crio")):
+                return True
+    except Exception:
+        pass
+    try:
+        env_p = Path("/proc/1/environ")
+        if env_p.is_file():
+            etxt = env_p.read_bytes().decode("utf-8", errors="ignore").lower()
+            if "container=" in etxt or "pterodactyl" in etxt:
+                return True
+    except Exception:
+        pass
+    return False
+
+def _read_cgroup_memory_info() -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "version": 0,
+        "limit_bytes": 0,
+        "current_bytes": 0,
+        "oom_events": 0,
+        "oom_kills": 0,
+    }
+    if not sys.platform.startswith("linux"):
+        return info
+
+    def _parse_int_file(p: Path) -> int:
+        try:
+            if not p.is_file():
+                return 0
+            raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+            if not raw or raw == "max":
+                return 0
+            val = int(raw)
+            if val <= 0 or val >= (1 << 50):
+                return 0
+            return val
+        except Exception:
+            return 0
+
+    cg2_max = Path("/sys/fs/cgroup/memory.max")
+    cg2_cur = Path("/sys/fs/cgroup/memory.current")
+    cg2_ev = Path("/sys/fs/cgroup/memory.events")
+    if cg2_max.is_file() or cg2_cur.is_file():
+        info["version"] = 2
+        info["limit_bytes"] = _parse_int_file(cg2_max)
+        info["current_bytes"] = _parse_int_file(cg2_cur)
+        try:
+            if cg2_ev.is_file():
+                for line in cg2_ev.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = line.strip().split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        if parts[0] == "oom":
+                            info["oom_events"] = int(parts[1])
+                        elif parts[0] == "oom_kill":
+                            info["oom_kills"] = int(parts[1])
+        except Exception:
+            pass
+        return info
+
+    cg1_max = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    cg1_cur = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    cg1_oom = Path("/sys/fs/cgroup/memory/memory.oom_control")
+    if cg1_max.is_file() or cg1_cur.is_file():
+        info["version"] = 1
+        info["limit_bytes"] = _parse_int_file(cg1_max)
+        info["current_bytes"] = _parse_int_file(cg1_cur)
+        try:
+            if cg1_oom.is_file():
+                for line in cg1_oom.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = line.strip().split()
+                    if len(parts) >= 2 and parts[0] == "oom_kill" and parts[1].isdigit():
+                        info["oom_kills"] = int(parts[1])
+        except Exception:
+            pass
+    return info
+
+def _detect_memory_info() -> dict[str, Any]:
+    host_total_mb = 0
+    host_avail_mb = 0
+    if sys.platform.startswith("linux"):
+        try:
+            mi = Path("/proc/meminfo")
+            if mi.is_file():
+                vals: dict[str, int] = {}
+                for line in mi.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ":" in line:
+                        k, rest = line.split(":", 1)
+                        nums = rest.strip().split()
+                        if nums and nums[0].isdigit():
+                            vals[k.strip()] = int(nums[0])
+                if vals.get("MemTotal"):
+                    host_total_mb = vals["MemTotal"] // 1024
+                if vals.get("MemAvailable"):
+                    host_avail_mb = vals["MemAvailable"] // 1024
+                elif vals.get("MemFree"):
+                    host_avail_mb = (vals.get("MemFree", 0) + vals.get("Buffers", 0) + vals.get("Cached", 0)) // 1024
+        except Exception:
+            pass
+    elif sys.platform.startswith("win"):
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            st = _MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                host_total_mb = int(st.ullTotalPhys // (1024 * 1024))
+                host_avail_mb = int(st.ullAvailPhys // (1024 * 1024))
+        except Exception:
+            pass
+    else:
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                host_total_mb = int((pages * page_size) // (1024 * 1024))
+                host_avail_mb = host_total_mb
+        except Exception:
+            pass
+
+    cg = _read_cgroup_memory_info()
+    cg_limit_mb = int(cg["limit_bytes"] // (1024 * 1024)) if cg["limit_bytes"] > 0 else 0
+    cg_current_mb = int(cg["current_bytes"] // (1024 * 1024)) if cg["current_bytes"] > 0 else 0
+
+    if cg_limit_mb > 0 and host_total_mb > 0:
+        effective_limit_mb = min(host_total_mb, cg_limit_mb)
+    else:
+        effective_limit_mb = cg_limit_mb or host_total_mb
+
+    if cg_limit_mb > 0:
+        cg_avail_mb = max(0, cg_limit_mb - cg_current_mb)
+        effective_avail_mb = min(host_avail_mb, cg_avail_mb) if host_avail_mb > 0 else cg_avail_mb
+    else:
+        effective_avail_mb = host_avail_mb
+
+    return {
+        "host_total_mb": host_total_mb,
+        "host_available_mb": host_avail_mb,
+        "cgroup_version": cg["version"],
+        "cgroup_limit_mb": cg_limit_mb,
+        "cgroup_current_mb": cg_current_mb,
+        "cgroup_oom_events": cg["oom_events"],
+        "cgroup_oom_kills": cg["oom_kills"],
+        "effective_limit_mb": effective_limit_mb,
+        "effective_available_mb": effective_avail_mb,
+        "is_container": _is_running_in_container() or cg_limit_mb > 0,
+    }
+
+def _effective_max_workers(cfg: Mapping[str, Any] | None = None, mem_info: Mapping[str, Any] | None = None) -> int:
+    try:
+        raw_cfg = cfg if cfg is not None else {}
+        configured = max(1, int(raw_cfg.get("max_workers", 3) or 1))
+    except Exception:
+        configured = 1
+    mem = dict(mem_info) if mem_info is not None else _detect_memory_info()
+    eff_limit = int(mem.get("effective_limit_mb") or 0)
+    eff_avail = int(mem.get("effective_available_mb") or 0)
+
+    if eff_limit > 0 and eff_limit <= 1536:
+        ram_cap = 1
+    elif eff_avail > 0 and eff_avail <= 750:
+        ram_cap = 1
+    elif eff_limit > 0 and eff_limit <= 2560:
+        ram_cap = 2
+    elif eff_limit > 0:
+        ram_cap = max(2, eff_limit // 750)
+    else:
+        ram_cap = configured
+    return max(1, min(configured, ram_cap))
+
+def _needs_no_sandbox_flag() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    if os.environ.get("ERC_NO_SANDBOX", "").strip() == "1":
+        return True
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True
+    if _is_running_in_container():
+        return True
+    try:
+        p_ns = Path("/proc/sys/kernel/unprivileged_userns_clone")
+        if p_ns.is_file() and p_ns.read_text(encoding="utf-8", errors="ignore").strip() == "0":
+            return True
+    except Exception:
+        pass
+    try:
+        p_aa = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        if p_aa.is_file() and p_aa.read_text(encoding="utf-8", errors="ignore").strip() == "1":
+            return True
+    except Exception:
+        pass
+    return False
+
+def _build_chromium_launch_args(force_no_sandbox: bool = False) -> list[str]:
+    args = list(_CHROMIUM_BASE_LAUNCH_ARGS)
+    if force_no_sandbox or _needs_no_sandbox_flag():
+        if "--no-sandbox" not in args:
+            args.append("--no-sandbox")
+        if "--disable-setuid-sandbox" not in args:
+            args.append("--disable-setuid-sandbox")
+    return args
+
+def _snapshot_child_chromium_pids() -> set[int]:
+    pids: set[int] = set()
+    if not sys.platform.startswith("linux"):
+        return pids
+    my_pid = os.getpid()
+    proc_root = Path("/proc")
+    try:
+        if not proc_root.is_dir():
+            return pids
+        ppid_map: dict[int, int] = {}
+        cmd_map: dict[int, str] = {}
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_txt.rfind(")")
+                if rparen > 0:
+                    fields = stat_txt[rparen + 2:].split()
+                    if len(fields) >= 2 and fields[1].isdigit():
+                        ppid_map[pid] = int(fields[1])
+                cmd_raw = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
+                cmd_map[pid] = cmd_raw
+            except Exception:
+                continue
+        for pid, cmd in cmd_map.items():
+            if pid == my_pid:
+                continue
+            if not any(tok in cmd for tok in ("chrome", "chromium", "headless_shell", "playwright")):
+                continue
+            cur = pid
+            depth = 0
+            while cur in ppid_map and depth < 12:
+                parent = ppid_map[cur]
+                if parent == my_pid:
+                    pids.add(pid)
+                    break
+                if parent <= 1 or parent == cur:
+                    break
+                cur = parent
+                depth += 1
+    except Exception:
+        pass
+    return pids
+
+def _reap_child_chromium_pids(before_pids: set[int]) -> int:
+    if not sys.platform.startswith("linux"):
+        return 0
+    after_pids = _snapshot_child_chromium_pids()
+    lingering = sorted(after_pids - set(before_pids or ()))
+    if not lingering:
+        return 0
+    reaped = 0
+    for pid in lingering:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            reaped += 1
+        except Exception:
+            pass
+    if reaped:
+        time.sleep(0.4)
+        still_alive = _snapshot_child_chromium_pids() - set(before_pids or ())
+        for pid in still_alive:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+    return reaped
 
 _FORBIDDEN_PORTABLE_SO_PREFIXES = (
     "libc.so",
@@ -206,15 +524,6 @@ def _collect_portable_linux_lib_dirs() -> list[str]:
     )
     return found_dirs
 
-def _apply_portable_linux_libs_to_environ() -> list[str]:
-    lib_dirs = _collect_portable_linux_lib_dirs()
-    if not lib_dirs:
-        return []
-    cur = [p for p in str(os.environ.get("LD_LIBRARY_PATH") or "").split(":") if p]
-    merged = list(dict.fromkeys(cur + lib_dirs))
-    os.environ["LD_LIBRARY_PATH"] = ":".join(merged)
-    return lib_dirs
-
 def _get_chromium_launch_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
     env = dict(base_env) if base_env is not None else os.environ.copy()
     if sys.platform.startswith("linux"):
@@ -249,7 +558,6 @@ def _default_playwright_cache_dir() -> Path:
     return home / ".cache" / "ms-playwright"
 
 def _configure_playwright_env() -> None:
-    _apply_portable_linux_libs_to_environ()
     local_dir = Path(_PLAYWRIGHT_LOCAL_BROWSERS_DIR)
     try:
         if local_dir.is_dir():
@@ -275,6 +583,31 @@ def _get_playwright_version_str() -> str:
         return str(importlib.metadata.version("playwright") or "").strip()
     except Exception:
         return ""
+
+def _get_playwright_expected_browsers() -> dict[str, dict[str, str]]:
+    expected: dict[str, dict[str, str]] = {}
+    try:
+        import playwright
+        pw_root = Path(playwright.__file__).resolve().parent
+        bj_path = pw_root / "driver" / "package" / "browsers.json"
+        if not bj_path.is_file():
+            matches = list(pw_root.rglob("browsers.json"))
+            if matches:
+                bj_path = matches[0]
+        if bj_path.is_file():
+            data = json.loads(bj_path.read_text(encoding="utf-8", errors="ignore"))
+            for item in data.get("browsers") or []:
+                if not isinstance(item, dict):
+                    continue
+                bname = str(item.get("name") or "").strip()
+                if bname in ("chromium", "chromium-headless-shell"):
+                    expected[bname] = {
+                        "revision": str(item.get("revision") or "").strip(),
+                        "version": str(item.get("browserVersion") or "").strip(),
+                    }
+    except Exception:
+        pass
+    return expected
 
 def _playwright_browser_cache_dirs() -> list[Path]:
     candidates: list[Path] = []
@@ -308,19 +641,35 @@ def _is_usable_executable(path: Path) -> bool:
     try:
         if not path.is_file():
             return False
+        if path.stat().st_size <= 0:
+            return False
         if sys.platform.startswith("win"):
             return True
         return os.access(str(path), os.X_OK)
     except Exception:
         return False
 
-def _find_playwright_chromium_executables() -> list[str]:
-    found: list[tuple[int, int, str]] = []
+def _is_valid_chromium_bundle(path: Path, min_size_bytes: int = 1024) -> bool:
+    try:
+        if not _is_usable_executable(path):
+            return False
+        if path.stat().st_size < min_size_bytes:
+            return False
+        return True
+    except Exception:
+        return False
+
+def _find_playwright_chromium_entries(prefer_headless: bool = True) -> list[dict[str, Any]]:
+    expected = _get_playwright_expected_browsers()
+    exp_full_rev = (expected.get("chromium") or {}).get("revision", "")
+    exp_hs_rev = (expected.get("chromium-headless-shell") or {}).get("revision", "") or exp_full_rev
     target_names = (
         ("chrome.exe", "chrome-headless-shell.exe", "headless_shell.exe")
         if sys.platform.startswith("win")
         else ("chrome", "chrome-headless-shell", "headless_shell")
     )
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for base in _playwright_browser_cache_dirs():
         try:
             if not base.is_dir():
@@ -329,24 +678,47 @@ def _find_playwright_chromium_executables() -> list[str]:
                 if not entry.is_dir() or not entry.name.startswith("chromium"):
                     continue
                 m_rev = re.search(r"(\d+)$", entry.name)
-                rev = int(m_rev.group(1)) if m_rev else 0
-                is_full = 0 if "headless_shell" in entry.name else 1
+                rev_str = m_rev.group(1) if m_rev else ""
+                rev_int = int(rev_str) if rev_str.isdigit() else 0
+                is_hs = "headless_shell" in entry.name.lower()
+                expected_rev = exp_hs_rev if is_hs else exp_full_rev
+                matches_expected = bool(expected_rev and rev_str == expected_rev)
                 for root, _dirs, files in os.walk(entry):
                     for fn in files:
                         if fn in target_names:
                             fp = Path(root) / fn
-                            if _is_usable_executable(fp):
-                                found.append((rev, is_full, str(fp)))
+                            fp_str = str(fp)
+                            if fp_str in seen:
+                                continue
+                            if not _is_usable_executable(fp):
+                                continue
+                            seen.add(fp_str)
+                            fn_is_hs = is_hs or ("headless" in fn.lower())
+                            entries.append(
+                                {
+                                    "path": fp_str,
+                                    "revision": rev_str,
+                                    "rev_int": rev_int,
+                                    "kind": "headless_shell" if fn_is_hs else "chromium",
+                                    "matches_expected": matches_expected,
+                                    "size": fp.stat().st_size,
+                                }
+                            )
         except Exception:
             continue
-    found.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    result: list[str] = []
-    seen: set[str] = set()
-    for _rev, _is_full, fp in found:
-        if fp not in seen:
-            seen.add(fp)
-            result.append(fp)
-    return result
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, int]:
+        kind_pref = 1 if (item["kind"] == "headless_shell" if prefer_headless else item["kind"] == "chromium") else 0
+        return (1 if item["matches_expected"] else 0, kind_pref, item["rev_int"])
+
+    entries.sort(key=_sort_key, reverse=True)
+    return entries
+
+def _find_playwright_chromium_executables(prefer_headless: bool = False, matched_only: bool = False) -> list[str]:
+    entries = _find_playwright_chromium_entries(prefer_headless=prefer_headless)
+    if matched_only:
+        entries = [e for e in entries if e["matches_expected"]]
+    return [e["path"] for e in entries]
 
 def _find_system_chromium_executable() -> str | None:
     if sys.platform.startswith("win"):
@@ -428,19 +800,180 @@ def _clean_playwright_error(err: Any) -> str:
     msg = " | ".join(parts) if parts else raw.strip()
     return msg[:380] or "Неизвестная ошибка Chromium"
 
-def _find_missing_linux_shared_libs(exe_paths: list[str] | None = None) -> list[str]:
+_SUPPORTED_DEBIAN_CODENAMES = {
+    "bullseye": "11",
+    "bookworm": "12",
+    "trixie": "13",
+    "sid": "sid",
+}
+
+_SUPPORTED_UBUNTU_CODENAMES = {
+    "focal": "20.04",
+    "jammy": "22.04",
+    "noble": "24.04",
+    "oracular": "24.10",
+    "plucky": "25.04",
+}
+
+_DEBIAN_VERSION_TO_CODENAME = {
+    "11": "bullseye",
+    "12": "bookworm",
+    "13": "trixie",
+}
+
+_UBUNTU_VERSION_TO_CODENAME = {
+    "20.04": "focal",
+    "22.04": "jammy",
+    "24.04": "noble",
+    "24.10": "oracular",
+    "25.04": "plucky",
+}
+
+def _detect_linux_env() -> dict[str, Any]:
+    raw_id = ""
+    id_like = ""
+    version_id = ""
+    codename = ""
+    pretty_name = platform.platform()
+    if sys.platform.startswith("linux"):
+        try:
+            os_rel = Path("/etc/os-release")
+            if os_rel.is_file():
+                kv: dict[str, str] = {}
+                for line in os_rel.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if "=" in line and not line.startswith("#"):
+                        k, v = line.split("=", 1)
+                        kv[k.strip()] = v.strip().strip('"').strip("'")
+                raw_id = kv.get("ID", "").strip().lower()
+                id_like = kv.get("ID_LIKE", "").strip().lower()
+                version_id = kv.get("VERSION_ID", "").strip()
+                codename = (kv.get("VERSION_CODENAME") or kv.get("UBUNTU_CODENAME") or "").strip().lower()
+                pretty_name = kv.get("PRETTY_NAME") or pretty_name
+        except Exception:
+            pass
+
+    mach = platform.machine().strip().lower()
+    if mach in ("x86_64", "amd64", "x64"):
+        arch = "amd64"
+        arch_supported = True
+    elif mach in ("aarch64", "arm64"):
+        arch = "arm64"
+        arch_supported = True
+    else:
+        arch = mach or "unknown"
+        arch_supported = False
+
+    libc_name = "unknown"
+    libc_ver = ""
+    is_musl = False
+    if sys.platform.startswith("linux"):
+        try:
+            ln, lv = platform.libc_ver()
+            if ln:
+                libc_name = ln.lower()
+                libc_ver = lv
+        except Exception:
+            pass
+        try:
+            if any(Path("/lib").glob("ld-musl-*.so*")) or any(Path("/usr/lib").glob("ld-musl-*.so*")):
+                if libc_name != "glibc":
+                    is_musl = True
+                    libc_name = "musl"
+        except Exception:
+            pass
+        if raw_id == "alpine":
+            is_musl = True
+            if libc_name == "unknown":
+                libc_name = "musl"
+
+    is_alpine = (raw_id == "alpine") or is_musl
+    distro_family = "unknown"
+    if is_alpine:
+        distro_family = "alpine"
+    elif raw_id == "ubuntu" or "ubuntu" in id_like.split():
+        distro_family = "ubuntu"
+        if not codename and version_id:
+            codename = _UBUNTU_VERSION_TO_CODENAME.get(version_id, "")
+    elif raw_id == "debian" or "debian" in id_like.split():
+        distro_family = "debian"
+        if not codename and version_id:
+            major = version_id.split(".", 1)[0]
+            codename = _DEBIAN_VERSION_TO_CODENAME.get(major, "")
+    elif raw_id:
+        distro_family = raw_id
+
+    supported_portable_debs = False
+    unsupported_reason = ""
     if not sys.platform.startswith("linux"):
-        return []
+        unsupported_reason = "not_linux"
+    elif not arch_supported:
+        unsupported_reason = f"Архитектура процессора {arch} не поддерживается для переносимых Linux-библиотек (нужны amd64 или arm64)."
+    elif is_alpine:
+        unsupported_reason = (
+            "Обнаружен Alpine Linux / musl libc. Стандартные сборки Playwright Chromium и .deb-пакеты требуют glibc "
+            "и несовместимы с musl. Установите системный Chromium (apk add chromium) или используйте образ Debian/Ubuntu."
+        )
+    elif distro_family == "ubuntu":
+        if codename in _SUPPORTED_UBUNTU_CODENAMES:
+            supported_portable_debs = True
+        else:
+            unsupported_reason = f"Версия Ubuntu ({version_id or codename or '?'}) не входит в список поддерживаемых для переносимых .deb-библиотек."
+    elif distro_family == "debian":
+        if codename in _SUPPORTED_DEBIAN_CODENAMES:
+            supported_portable_debs = True
+        else:
+            unsupported_reason = f"Версия Debian ({version_id or codename or '?'}) не входит в список поддерживаемых для переносимых .deb-библиотек."
+    else:
+        unsupported_reason = (
+            f"Дистрибутив {pretty_name or distro_family} не основан на поддерживаемых Debian/Ubuntu; "
+            "автозагрузка .deb-библиотек отключена во избежание несовместимости."
+        )
+
+    return {
+        "id": raw_id,
+        "id_like": id_like,
+        "distro_family": distro_family,
+        "version_id": version_id,
+        "codename": codename,
+        "pretty_name": pretty_name,
+        "arch": arch,
+        "arch_supported": arch_supported,
+        "libc": libc_name,
+        "libc_version": libc_ver,
+        "is_alpine": is_alpine,
+        "is_musl": is_musl,
+        "supported_portable_debs": supported_portable_debs,
+        "unsupported_reason": unsupported_reason,
+    }
+
+def _detect_linux_deb_distro() -> tuple[str, str, str]:
+    info = _detect_linux_env()
+    return info["distro_family"], info["codename"], info["arch"]
+
+def _inspect_linux_binary_deps(
+    exe_paths: list[str] | None = None,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {"missing_so": [], "abi_incompatible": []}
+    if not sys.platform.startswith("linux"):
+        return result
     ldd_bin = shutil.which("ldd")
     if not ldd_bin:
-        return []
-    targets = exe_paths if exe_paths is not None else _find_playwright_chromium_executables()
+        return result
+    if exe_paths is not None:
+        targets = [p for p in exe_paths if p]
+    else:
+        targets = _find_playwright_chromium_executables(prefer_headless=True)[:2]
+        sys_exe = _find_system_chromium_executable()
+        if sys_exe and sys_exe not in targets:
+            targets.append(sys_exe)
     if not targets:
-        return []
-    env = _get_chromium_launch_env()
-    missing: list[str] = []
-    seen: set[str] = set()
-    for exe in targets[:2]:
+        return result
+    env = _get_chromium_launch_env(extra_env)
+    seen_so: set[str] = set()
+    seen_abi: set[str] = set()
+    for exe in targets[:3]:
         try:
             res = subprocess.run(
                 [ldd_bin, exe],
@@ -451,49 +984,26 @@ def _find_missing_linux_shared_libs(exe_paths: list[str] | None = None) -> list[
                 encoding="utf-8",
                 errors="replace",
             )
-            for line in (res.stdout or "").splitlines():
-                if "=> not found" in line:
-                    lib_name = line.strip().split()[0].strip()
-                    if lib_name and lib_name not in seen:
-                        seen.add(lib_name)
-                        missing.append(lib_name)
+            combined = (res.stdout or "") + "\n" + (res.stderr or "")
+            for line in combined.splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                if "=> not found" in s:
+                    lib_name = s.split()[0].strip()
+                    if lib_name and lib_name not in seen_so:
+                        seen_so.add(lib_name)
+                        result["missing_so"].append(lib_name)
+                elif any(tok in s for tok in ("GLIBC_", "GLIBCXX_", "CXXABI_", "not found (required by")):
+                    if "not found" in s.lower() and s not in seen_abi:
+                        seen_abi.add(s)
+                        result["abi_incompatible"].append(s[:180])
         except Exception:
             continue
-    return missing
+    return result
 
-def _detect_linux_deb_distro() -> tuple[str, str, str]:
-    distro_id = "debian"
-    codename = "bookworm"
-    try:
-        os_rel = Path("/etc/os-release")
-        if os_rel.is_file():
-            kv: dict[str, str] = {}
-            for line in os_rel.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = line.strip()
-                if "=" in line and not line.startswith("#"):
-                    k, v = line.split("=", 1)
-                    kv[k.strip()] = v.strip().strip('"').strip("'")
-            raw_id = kv.get("ID", "").lower()
-            id_like = kv.get("ID_LIKE", "").lower()
-            if "ubuntu" in raw_id or "ubuntu" in id_like:
-                distro_id = "ubuntu"
-                codename = kv.get("VERSION_CODENAME") or kv.get("UBUNTU_CODENAME") or "jammy"
-            elif "debian" in raw_id or "debian" in id_like:
-                distro_id = "debian"
-                codename = kv.get("VERSION_CODENAME") or "bookworm"
-            else:
-                distro_id = raw_id or "debian"
-                codename = kv.get("VERSION_CODENAME") or "bookworm"
-    except Exception:
-        pass
-    mach = platform.machine().strip().lower()
-    if mach in ("x86_64", "amd64", "x64"):
-        arch = "amd64"
-    elif mach in ("aarch64", "arm64"):
-        arch = "arm64"
-    else:
-        arch = "amd64"
-    return distro_id, codename, arch
+def _find_missing_linux_shared_libs(exe_paths: list[str] | None = None) -> list[str]:
+    return _inspect_linux_binary_deps(exe_paths=exe_paths)["missing_so"]
 
 def _parse_deb_depends(dep_str: str) -> list[str]:
     out: list[str] = []
@@ -505,68 +1015,184 @@ def _parse_deb_depends(dep_str: str) -> list[str]:
                 break
     return out
 
+def _download_file_with_retries(
+    session: requests.Session,
+    url: str,
+    dest_path: Path,
+    expected_sha256: str = "",
+    timeout: tuple[float, float] = (15.0, 60.0),
+    retries: int = 3,
+) -> tuple[bool, str]:
+    if not str(url or "").lower().startswith("https://"):
+        return False, "отклонена небезопасная ссылка (требуется HTTPS)"
+    want_hash = str(expected_sha256 or "").strip().lower()
+    last_err = ""
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            with session.get(url, stream=True, timeout=timeout, verify=True) as resp:
+                if resp.status_code != 200:
+                    last_err = f"HTTP {resp.status_code}"
+                    if resp.status_code in (404, 403, 410):
+                        break
+                else:
+                    digest = hashlib.sha256()
+                    written = 0
+                    with dest_path.open("wb") as fout:
+                        for chunk in resp.iter_content(chunk_size=131072):
+                            if chunk:
+                                fout.write(chunk)
+                                digest.update(chunk)
+                                written += len(chunk)
+                    if written <= 0:
+                        last_err = "пустой ответ сервера"
+                    elif want_hash and digest.hexdigest().lower() != want_hash:
+                        try:
+                            dest_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        last_err = "несовпадение SHA256 контрольной суммы"
+                        break
+                    else:
+                        return True, ""
+        except Exception as e:
+            last_err = _clean_playwright_error(e)
+        try:
+            dest_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        if attempt < retries:
+            time.sleep(min(4.0, float(2 ** (attempt - 1))))
+    return False, last_err or "ошибка загрузки"
+
+def _fetch_release_sha256_map(
+    session: requests.Session,
+    base_url: str,
+    suite: str,
+) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for rel_name in ("InRelease", "Release"):
+        url = f"{base_url}/dists/{suite}/{rel_name}"
+        try:
+            resp = session.get(url, timeout=(15.0, 30.0), verify=True)
+            if resp.status_code != 200 or not resp.text:
+                continue
+            in_sha256 = False
+            for line in resp.text.splitlines():
+                stripped = line.strip()
+                if stripped == "SHA256:":
+                    in_sha256 = True
+                    continue
+                if in_sha256:
+                    if not line.startswith(" ") and not line.startswith("\t"):
+                        if stripped and not stripped.startswith("-"):
+                            break
+                        continue
+                    parts = stripped.split()
+                    if len(parts) >= 3 and len(parts[0]) == 64 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                        hashes[parts[2]] = parts[0].lower()
+            if hashes:
+                return hashes
+        except Exception:
+            continue
+    return hashes
+
 def _fetch_deb_packages_index(
     session: requests.Session,
     distro_id: str,
     codename: str,
     arch: str,
-) -> tuple[str, dict[str, dict[str, Any]], dict[str, str]]:
+) -> tuple[str, dict[str, dict[str, Any]], dict[str, str], str]:
     if distro_id == "ubuntu":
-        base_url = "http://archive.ubuntu.com/ubuntu" if arch == "amd64" else "http://ports.ubuntu.com/ubuntu-ports"
+        base_url = "https://archive.ubuntu.com/ubuntu" if arch == "amd64" else "https://ports.ubuntu.com/ubuntu-ports"
         components = ("main", "universe")
-    else:
-        base_url = "http://deb.debian.org/debian"
+        suites = (codename, f"{codename}-updates")
+    elif distro_id == "debian":
+        base_url = "https://deb.debian.org/debian"
         components = ("main",)
+        suites = (codename,)
+    else:
+        return "", {}, {}, f"неподдерживаемый дистрибутив {distro_id}"
 
     index: dict[str, dict[str, Any]] = {}
     provides_map: dict[str, str] = {}
+    last_err = ""
 
-    for comp in components:
-        raw_text = ""
-        for ext, decomp in ((".gz", gzip.decompress), (".xz", lzma.decompress)):
-            url = f"{base_url}/dists/{codename}/{comp}/binary-{arch}/Packages{ext}"
-            try:
-                resp = session.get(url, timeout=(15, 60))
-                if resp.status_code == 200 and resp.content:
-                    raw_text = decomp(resp.content).decode("utf-8", errors="ignore")
-                    break
-            except Exception:
-                continue
-        if not raw_text:
+    for suite in suites:
+        rel_hashes = _fetch_release_sha256_map(session, base_url, suite)
+        if not rel_hashes:
+            if suite == codename:
+                last_err = f"не удалось загрузить и проверить Release-файл ({base_url}/dists/{suite}/Release)"
             continue
 
-        cur_pkg = ""
-        cur_file = ""
-        cur_deps = ""
-        cur_prov = ""
+        for comp in components:
+            with tempfile.TemporaryDirectory(prefix="erc_pkgidx_") as td_idx:
+                downloaded_path: Path | None = None
+                open_fn = None
+                for ext, opener in ((".gz", gzip.open), (".xz", lzma.open)):
+                    rel_key = f"{comp}/binary-{arch}/Packages{ext}"
+                    expected_sha = rel_hashes.get(rel_key, "")
+                    if not expected_sha:
+                        continue
+                    url = f"{base_url}/dists/{suite}/{rel_key}"
+                    tmp_idx = Path(td_idx) / f"Packages{ext}"
+                    ok_dl, dl_err = _download_file_with_retries(
+                        session,
+                        url,
+                        tmp_idx,
+                        expected_sha256=expected_sha,
+                        timeout=(15.0, 60.0),
+                        retries=3,
+                    )
+                    if ok_dl:
+                        downloaded_path = tmp_idx
+                        open_fn = opener
+                        break
+                    last_err = dl_err
+                if downloaded_path is None or open_fn is None:
+                    continue
 
-        def _commit() -> None:
-            if cur_pkg and cur_file and cur_pkg not in index:
-                index[cur_pkg] = {
-                    "filename": cur_file,
-                    "depends": _parse_deb_depends(cur_deps),
-                }
-                if cur_prov:
-                    for pv in _parse_deb_depends(cur_prov):
-                        if pv not in provides_map:
-                            provides_map[pv] = cur_pkg
+                cur_pkg = ""
+                cur_file = ""
+                cur_deps = ""
+                cur_prov = ""
+                cur_sha256 = ""
 
-        for line in raw_text.splitlines():
-            if not line.strip():
-                _commit()
-                cur_pkg = cur_file = cur_deps = cur_prov = ""
-                continue
-            if line.startswith("Package: "):
-                cur_pkg = line[9:].strip()
-            elif line.startswith("Filename: "):
-                cur_file = line[10:].strip()
-            elif line.startswith("Depends: "):
-                cur_deps = line[9:].strip()
-            elif line.startswith("Provides: "):
-                cur_prov = line[10:].strip()
-        _commit()
+                def _commit() -> None:
+                    if cur_pkg and cur_file and cur_sha256:
+                        if cur_pkg not in index or suite.endswith("-updates"):
+                            index[cur_pkg] = {
+                                "filename": cur_file,
+                                "depends": _parse_deb_depends(cur_deps),
+                                "sha256": cur_sha256.lower(),
+                            }
+                        if cur_prov:
+                            for pv in _parse_deb_depends(cur_prov):
+                                if pv not in provides_map:
+                                    provides_map[pv] = cur_pkg
 
-    return base_url, index, provides_map
+                try:
+                    with open_fn(downloaded_path, "rt", encoding="utf-8", errors="ignore") as f_idx:
+                        for line in f_idx:
+                            if not line.strip():
+                                _commit()
+                                cur_pkg = cur_file = cur_deps = cur_prov = cur_sha256 = ""
+                                continue
+                            if line.startswith("Package: "):
+                                cur_pkg = line[9:].strip()
+                            elif line.startswith("Filename: "):
+                                cur_file = line[10:].strip()
+                            elif line.startswith("Depends: "):
+                                cur_deps = line[9:].strip()
+                            elif line.startswith("Provides: "):
+                                cur_prov = line[10:].strip()
+                            elif line.startswith("SHA256: "):
+                                cur_sha256 = line[8:].strip()
+                    _commit()
+                except Exception as e_parse:
+                    last_err = _clean_playwright_error(e_parse)
+                    continue
+
+    return base_url, index, provides_map, last_err
 
 def _scan_existing_linux_sys_libs() -> set[str]:
     existing: set[str] = set()
@@ -591,95 +1217,169 @@ def _scan_existing_linux_sys_libs() -> set[str]:
             continue
     return existing
 
+def _is_safe_archive_relpath(rel_name: str) -> bool:
+    norm = str(rel_name or "").replace("\\", "/")
+    if not norm or norm.startswith("/"):
+        return False
+    cleaned = norm.lstrip("./")
+    if not cleaned:
+        return False
+    parts = Path(cleaned).parts
+    if any(part in ("..", "") or part.startswith("/") for part in parts):
+        return False
+    return True
+
+def _safe_extract_tar_members(tf: tarfile.TarFile, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    allowed_prefixes = ("usr/lib/", "lib/", "usr/lib64/", "lib64/")
+    for m in tf.getmembers():
+        if not (m.isfile() or m.issym()):
+            continue
+        if not _is_safe_archive_relpath(m.name):
+            continue
+        rel_clean = m.name.lstrip("./")
+        if not any(rel_clean.startswith(pref) for pref in allowed_prefixes):
+            continue
+        out_path = (dest_resolved / rel_clean).resolve()
+        try:
+            out_path.relative_to(dest_resolved)
+        except Exception:
+            continue
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if m.issym():
+            link_name = str(m.linkname or "")
+            if not link_name:
+                continue
+            if not link_name.startswith("/"):
+                resolved_target = (out_path.parent / link_name).resolve()
+                try:
+                    resolved_target.relative_to(dest_resolved)
+                except Exception:
+                    continue
+            try:
+                if out_path.exists() or out_path.is_symlink():
+                    out_path.unlink()
+                os.symlink(link_name, out_path)
+            except Exception:
+                continue
+        elif m.isfile():
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                continue
+            try:
+                with fobj, out_path.open("wb") as fout:
+                    shutil.copyfileobj(fobj, fout)
+            except Exception:
+                continue
+
 def _extract_deb_libs(deb_path: Path, target_root: Path, existing_sys_libs: set[str]) -> int:
     extracted = 0
+    target_resolved = target_root.resolve()
     with tempfile.TemporaryDirectory(prefix="erc_deb_") as td:
         td_path = Path(td)
+        td_resolved = td_path.resolve()
         unpacked = False
-        dpkg_deb = shutil.which("dpkg-deb")
-        if dpkg_deb:
-            try:
-                res = subprocess.run(
-                    [dpkg_deb, "-x", str(deb_path), str(td_path)],
-                    timeout=60,
-                    capture_output=True,
-                    text=True,
-                )
-                if res.returncode == 0:
-                    unpacked = True
-            except Exception:
-                unpacked = False
-
-        if not unpacked:
-            try:
-                raw = deb_path.read_bytes()
-                if not raw.startswith(b"!<arch>\n"):
-                    return 0
-                pos = 8
-                data_member: tuple[str, bytes] | None = None
-                while pos + 60 <= len(raw):
-                    hdr = raw[pos:pos + 60]
-                    pos += 60
-                    name = hdr[0:16].decode("ascii", errors="ignore").strip().rstrip("/")
-                    size_str = hdr[48:58].decode("ascii", errors="ignore").strip()
-                    size = int(size_str)
-                    chunk = raw[pos:pos + size]
-                    pos += size
-                    if size % 2 == 1:
-                        pos += 1
-                    if name.startswith("data.tar"):
-                        data_member = (name, chunk)
-                        break
-                if data_member is not None:
-                    mname, mbytes = data_member
-                    if mname.endswith(".zst") and shutil.which("tar"):
+        try:
+            raw = deb_path.read_bytes()
+            if not raw.startswith(b"!<arch>\n"):
+                return 0
+            pos = 8
+            data_member: tuple[str, bytes] | None = None
+            while pos + 60 <= len(raw):
+                hdr = raw[pos:pos + 60]
+                pos += 60
+                name = hdr[0:16].decode("ascii", errors="ignore").strip().rstrip("/")
+                size_str = hdr[48:58].decode("ascii", errors="ignore").strip()
+                size = int(size_str)
+                if size < 0 or pos + size > len(raw):
+                    break
+                chunk = raw[pos:pos + size]
+                pos += size
+                if size % 2 == 1:
+                    pos += 1
+                if name.startswith("data.tar"):
+                    data_member = (name, chunk)
+                    break
+            if data_member is not None:
+                mname, mbytes = data_member
+                if mname.endswith(".zst"):
+                    dpkg_deb = shutil.which("dpkg-deb")
+                    if dpkg_deb:
+                        res = subprocess.run(
+                            [dpkg_deb, "-x", str(deb_path), str(td_path)],
+                            timeout=60,
+                            capture_output=True,
+                            text=True,
+                        )
+                        unpacked = res.returncode == 0
+                    elif shutil.which("tar"):
                         tar_tmp = td_path / mname
                         tar_tmp.write_bytes(mbytes)
-                        subprocess.run(
+                        res = subprocess.run(
                             ["tar", "--zstd", "-xf", str(tar_tmp), "-C", str(td_path)],
                             timeout=60,
                             capture_output=True,
                         )
                         tar_tmp.unlink(missing_ok=True)
-                    else:
-                        with tarfile.open(fileobj=io.BytesIO(mbytes), mode="r:*") as tf:
-                            members = [
-                                m
-                                for m in tf.getmembers()
-                                if any(
-                                    m.name.lstrip("./").startswith(pref)
-                                    for pref in ("usr/lib/", "lib/", "usr/lib64/", "lib64/")
-                                )
-                            ]
-                            tf.extractall(path=td_path, members=members)
-            except Exception:
-                return 0
+                        unpacked = res.returncode == 0
+                else:
+                    with tarfile.open(fileobj=io.BytesIO(mbytes), mode="r:*") as tf:
+                        _safe_extract_tar_members(tf, td_path)
+                        unpacked = True
+        except Exception:
+            unpacked = False
+
+        if not unpacked:
+            return 0
 
         for dirpath, _dirnames, filenames in os.walk(td_path):
-            rel_dir = Path(dirpath).relative_to(td_path)
+            cur_dir = Path(dirpath)
+            try:
+                rel_dir = cur_dir.resolve().relative_to(td_resolved)
+            except Exception:
+                continue
             rel_str = rel_dir.as_posix()
             if not any(rel_str == p or rel_str.startswith(p + "/") for p in ("usr/lib", "lib", "usr/lib64", "lib64")):
                 continue
             for fn in filenames:
-                if ".so" not in fn:
+                if ".so" not in fn or "/" in fn or "\\" in fn or fn in (".", ".."):
                     continue
                 if any(fn.startswith(pref) for pref in _FORBIDDEN_PORTABLE_SO_PREFIXES):
                     continue
                 if fn in existing_sys_libs:
                     continue
-                src = Path(dirpath) / fn
-                dst = target_root / rel_dir / fn
+                src = cur_dir / fn
+                dst = (target_resolved / rel_dir / fn)
+                try:
+                    dst.parent.resolve().relative_to(target_resolved)
+                except Exception:
+                    continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     if dst.exists() or dst.is_symlink():
                         dst.unlink()
                     if src.is_symlink():
                         link_target = os.readlink(src)
-                        if link_target.startswith("/") and not os.path.exists(link_target):
-                            link_target = str((target_root / link_target.lstrip("/")).resolve())
+                        if link_target.startswith("/"):
+                            if not _is_safe_archive_relpath(link_target.lstrip("/")):
+                                continue
+                            candidate_local = (target_resolved / link_target.lstrip("/")).resolve()
+                            try:
+                                candidate_local.relative_to(target_resolved)
+                            except Exception:
+                                continue
+                            link_target = str(candidate_local)
+                        else:
+                            resolved_rel = (dst.parent / link_target).resolve()
+                            try:
+                                resolved_rel.relative_to(target_resolved)
+                            except Exception:
+                                continue
                         os.symlink(link_target, dst)
-                    else:
+                    elif src.is_file():
                         shutil.copy2(src, dst)
+                    else:
+                        continue
                     extracted += 1
                 except Exception:
                     continue
@@ -717,28 +1417,60 @@ def _match_so_to_deb_packages(missing_sos: list[str], index: dict[str, dict[str,
                     break
     return matched
 
-def _install_portable_linux_chromium_libs() -> tuple[int, list[str]]:
+def _install_portable_linux_chromium_libs(exe_paths: list[str] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "extracted": 0,
+        "packages": 0,
+        "missing_so": [],
+        "abi_incompatible": [],
+        "error_code": "",
+        "error": "",
+    }
     if not sys.platform.startswith("linux"):
-        return 0, []
-    distro_id, codename, arch = _detect_linux_deb_distro()
+        return out
+
+    linux_env = _detect_linux_env()
+    if not linux_env["supported_portable_debs"]:
+        out["error_code"] = "ABI_INCOMPATIBLE" if linux_env["is_alpine"] else "MISSING_LIBS"
+        out["error"] = linux_env["unsupported_reason"]
+        logger.warning(f"{LP} Пропуск автозагрузки переносимых библиотек: {out['error']}")
+        deps_now = _inspect_linux_binary_deps(exe_paths=exe_paths)
+        out["missing_so"] = deps_now["missing_so"]
+        out["abi_incompatible"] = deps_now["abi_incompatible"]
+        return out
+
+    deps_before = _inspect_linux_binary_deps(exe_paths=exe_paths)
+    if deps_before["abi_incompatible"]:
+        out["abi_incompatible"] = deps_before["abi_incompatible"]
+        out["missing_so"] = deps_before["missing_so"]
+        out["error_code"] = "ABI_INCOMPATIBLE"
+        out["error"] = f"Несовместимость системной GLIBC/GLIBCXX: {'; '.join(deps_before['abi_incompatible'][:3])}"
+        logger.error(f"{LP} {out['error']}")
+        return out
+
+    distro_id = linux_env["distro_family"]
+    codename = linux_env["codename"]
+    arch = linux_env["arch"]
     target_root = Path(_PLAYWRIGHT_LINUX_LIBS_DIR)
     target_root.mkdir(parents=True, exist_ok=True)
     logger.info(
-        f"{LP} Загрузка переносимых Linux-библиотек для Chromium без root "
+        f"{LP} Загрузка переносимых Linux-библиотек для Chromium по HTTPS с проверкой SHA256 "
         f"({distro_id}/{codename}/{arch} -> {_PLAYWRIGHT_LINUX_LIBS_DIR})..."
     )
     print(f"{LP} Загрузка переносимых библиотек Chromium без root ({distro_id}/{codename}/{arch})...")
 
     session = requests.Session()
-    session.headers.update({"User-Agent": "ERC-Plugin/1.0.1"})
+    session.headers.update({"User-Agent": "ERC-Plugin/1.0.2"})
     try:
-        base_url, index, provides_map = _fetch_deb_packages_index(session, distro_id, codename, arch)
-        if not index and (distro_id != "debian" or codename != "bookworm"):
-            logger.warning(f"{LP} Не удалось загрузить индекс {distro_id}/{codename}, пробуем fallback debian/bookworm...")
-            base_url, index, provides_map = _fetch_deb_packages_index(session, "debian", "bookworm", arch)
+        base_url, index, provides_map, idx_err = _fetch_deb_packages_index(session, distro_id, codename, arch)
         if not index:
-            logger.warning(f"{LP} Не удалось загрузить индекс пакетов для переносимых библиотек Chromium.")
-            return 0, _find_missing_linux_shared_libs()
+            out["error_code"] = "NETWORK_ERROR"
+            out["error"] = f"Не удалось загрузить проверенный индекс пакетов {distro_id}/{codename}/{arch}: {idx_err or 'сервер недоступен'}"
+            logger.warning(f"{LP} {out['error']}")
+            deps_now = _inspect_linux_binary_deps(exe_paths=exe_paths)
+            out["missing_so"] = deps_now["missing_so"]
+            out["abi_incompatible"] = deps_now["abi_incompatible"]
+            return out
 
         existing_sys_libs = _scan_existing_linux_sys_libs()
         downloaded_pkgs: set[str] = set()
@@ -782,13 +1514,23 @@ def _install_portable_linux_chromium_libs() -> tuple[int, list[str]]:
                     if not meta:
                         continue
                     rel_fn = meta["filename"]
+                    exp_sha = meta.get("sha256", "")
+                    if not exp_sha:
+                        continue
                     deb_url = f"{base_url}/{rel_fn}"
                     deb_file = dl_path / f"{pkg}.deb"
                     try:
-                        resp = session.get(deb_url, timeout=(15, 45))
-                        if resp.status_code != 200 or not resp.content:
+                        ok_dl, dl_err = _download_file_with_retries(
+                            session,
+                            deb_url,
+                            deb_file,
+                            expected_sha256=exp_sha,
+                            timeout=(15.0, 45.0),
+                            retries=2,
+                        )
+                        if not ok_dl:
+                            logger.debug(f"{LP} Пропуск пакета {pkg}: {dl_err}")
                             continue
-                        deb_file.write_bytes(resp.content)
                         ext_n = _extract_deb_libs(deb_file, target_root, existing_sys_libs)
                         count_here += ext_n
                         total_extracted += ext_n
@@ -800,26 +1542,32 @@ def _install_portable_linux_chromium_libs() -> tuple[int, list[str]]:
                             deb_file.unlink(missing_ok=True)
                         except Exception:
                             pass
-            _apply_portable_linux_libs_to_environ()
             return count_here
 
-        initial_missing = _find_missing_linux_shared_libs()
+        initial_missing = deps_before["missing_so"]
         seed_list = list(_CHROMIUM_PORTABLE_SEED_PACKAGES) + _match_so_to_deb_packages(initial_missing, index)
         _resolve_and_install(seed_list)
 
-        remaining = _find_missing_linux_shared_libs()
-        if remaining:
-            extra_seeds = _match_so_to_deb_packages(remaining, index)
+        deps_after = _inspect_linux_binary_deps(exe_paths=exe_paths)
+        if deps_after["missing_so"] and not deps_after["abi_incompatible"]:
+            extra_seeds = _match_so_to_deb_packages(deps_after["missing_so"], index)
             if extra_seeds:
-                logger.info(f"{LP} Догружаем оставшиеся библиотеки ({len(remaining)} шт.): {', '.join(remaining[:8])}")
+                logger.info(f"{LP} Догружаем оставшиеся библиотеки ({len(deps_after['missing_so'])} шт.): {', '.join(deps_after['missing_so'][:8])}")
                 _resolve_and_install(extra_seeds, max_pkgs=180)
-                remaining = _find_missing_linux_shared_libs()
+                deps_after = _inspect_linux_binary_deps(exe_paths=exe_paths)
 
+        out["extracted"] = total_extracted
+        out["packages"] = len(downloaded_pkgs)
+        out["missing_so"] = deps_after["missing_so"]
+        out["abi_incompatible"] = deps_after["abi_incompatible"]
+        if deps_after["abi_incompatible"]:
+            out["error_code"] = "ABI_INCOMPATIBLE"
+            out["error"] = f"Несовместимость GLIBC/GLIBCXX: {'; '.join(deps_after['abi_incompatible'][:3])}"
         logger.info(
             f"{LP} Переносимые Linux-библиотеки извлечены: {total_extracted} файлов "
-            f"(пакетов: {len(downloaded_pkgs)}, осталось не найденных .so: {len(remaining)})."
+            f"(проверено пакетов SHA256: {len(downloaded_pkgs)}, осталось не найденных .so: {len(out['missing_so'])})."
         )
-        return total_extracted, remaining
+        return out
     finally:
         session.close()
 
@@ -829,7 +1577,14 @@ def _set_playwright_state(
     checking: bool | None = None,
     ready: bool | None = None,
     error: str | None = None,
+    error_code: str | None = None,
     launcher: str | None = None,
+    chromium_version: str | None = None,
+    executable_path: str | None = None,
+    verified_strategy: dict[str, Any] | None = None,
+    clear_verified_strategy: bool = False,
+    sandbox_disabled: bool | None = None,
+    portable_libs: bool | None = None,
 ) -> None:
     with _playwright_state_lock:
         if checked is not None:
@@ -838,12 +1593,33 @@ def _set_playwright_state(
             _playwright_state["checking"] = checking
         if ready is not None:
             _playwright_state["ready"] = ready
+            if ready:
+                _playwright_state["runtime_launch_failures"] = 0
         if error is not None:
             _playwright_state["error"] = error
+        if error_code is not None:
+            _playwright_state["error_code"] = error_code
         if launcher is not None:
             _playwright_state["launcher"] = launcher
+        if chromium_version is not None:
+            _playwright_state["chromium_version"] = chromium_version
+        if executable_path is not None:
+            _playwright_state["executable_path"] = executable_path
+        if clear_verified_strategy:
+            _playwright_state["verified_strategy"] = None
+        elif verified_strategy is not None:
+            _playwright_state["verified_strategy"] = dict(verified_strategy)
+        if sandbox_disabled is not None:
+            _playwright_state["sandbox_disabled"] = sandbox_disabled
+        if portable_libs is not None:
+            _playwright_state["portable_libs"] = portable_libs
         if checked:
             _playwright_state["checked_at"] = time.time()
+
+def _get_verified_launch_strategy() -> dict[str, Any] | None:
+    with _playwright_state_lock:
+        st = _playwright_state.get("verified_strategy")
+        return dict(st) if isinstance(st, dict) else None
 
 def _is_playwright_ready() -> tuple[bool, str]:
     with _playwright_state_lock:
@@ -866,8 +1642,10 @@ def _get_playwright_status_summary() -> tuple[bool, str]:
         ready = bool(_playwright_state.get("ready"))
         err = str(_playwright_state.get("error") or "").strip()
         launcher = str(_playwright_state.get("launcher") or "").strip()
+        cr_ver = str(_playwright_state.get("chromium_version") or "").strip()
     if checked and ready:
-        return True, launcher or "chromium"
+        suffix = f" ({cr_ver})" if cr_ver else ""
+        return True, f"{launcher or 'chromium'}{suffix}"
     if checking:
         return False, "идёт проверка / установка..."
     if checked and not ready:
@@ -904,7 +1682,7 @@ def _install_playwright_package() -> tuple[bool, str]:
     ):
         try:
             res = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "playwright", "--quiet", "--no-warn-script-location", *extra_args],
+                [sys.executable, "-m", "pip", "install", _PLAYWRIGHT_PIP_SPEC, "--quiet", "--no-warn-script-location", *extra_args],
                 timeout=240,
                 capture_output=True,
                 text=True,
@@ -932,89 +1710,579 @@ def _install_playwright_package() -> tuple[bool, str]:
             last_err = _clean_playwright_error(e_pip)
     return False, f"Библиотека playwright не установлена ({last_err or 'pip install playwright не удался'})"
 
-def _probe_chromium_launch() -> tuple[bool, str, str]:
+def _read_linux_boot_id() -> str:
+    if not sys.platform.startswith("linux"):
+        return ""
     try:
-        from playwright.sync_api import sync_playwright
+        p = Path("/proc/sys/kernel/random/boot_id")
+        if p.is_file():
+            return p.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        pass
+    return ""
+
+def _read_probe_guard() -> dict[str, Any]:
+    if not os.path.exists(_PLAYWRIGHT_PROBE_GUARD_FILE):
+        return {}
+    try:
+        with open(_PLAYWRIGHT_PROBE_GUARD_FILE, "r", encoding="utf-8") as fg:
+            data = json.load(fg)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _write_probe_guard(
+    stage: str,
+    crashes: int = 1,
+    blocked: bool = False,
+    oom_confirmed: bool = False,
+) -> None:
+    try:
+        os.makedirs(STORAGE_DIR, exist_ok=True)
+        mem = _detect_memory_info()
+        payload = {
+            "in_progress": not blocked,
+            "blocked": blocked,
+            "stage": stage,
+            "crashes": int(crashes),
+            "oom_kills_before": int(mem.get("cgroup_oom_kills") or 0),
+            "oom_confirmed": bool(oom_confirmed),
+            "boot_id": _read_linux_boot_id(),
+            "pid": os.getpid(),
+            "ts": time.time(),
+        }
+        with open(_PLAYWRIGHT_PROBE_GUARD_FILE, "w", encoding="utf-8") as fg:
+            json.dump(payload, fg, indent=2)
+            fg.flush()
+            try:
+                os.fsync(fg.fileno())
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+def _clear_probe_guard() -> None:
+    try:
+        if os.path.exists(_PLAYWRIGHT_PROBE_GUARD_FILE):
+            os.remove(_PLAYWRIGHT_PROBE_GUARD_FILE)
+    except Exception:
+        pass
+
+def _is_oom_error(err: str) -> bool:
+    low = str(err or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "out of memory",
+            "cgroup oom",
+            "подтверждён oom",
+            "недостаточно озу",
+            "нехватка озу",
+            "out_of_memory",
+        )
+    )
+
+def _classify_playwright_failure(
+    err_text: str,
+    *,
+    returncode: int = 0,
+    missing_so: list[str] | None = None,
+    abi_incompat: list[str] | None = None,
+    oom_confirmed: bool = False,
+    is_alpine: bool = False,
+) -> str:
+    low = str(err_text or "").lower().replace("\u2019", "'")
+    if oom_confirmed or _is_oom_error(low):
+        return "OUT_OF_MEMORY"
+    if abi_incompat or is_alpine or "glibc_" in low or "glibcxx_" in low or "musl" in low:
+        return "ABI_INCOMPATIBLE"
+    if missing_so or "error while loading shared libraries" in low or "cannot open shared object" in low or "missing dependencies" in low:
+        return "MISSING_LIBS"
+    if "no module named 'playwright'" in low or "библиотека playwright не установлена" in low:
+        return "MISSING_PACKAGE"
+    if ("executable" in low and "exist" in low) or "playwright install" in low or "не найден рабочий браузер" in low:
+        return "MISSING_BROWSER"
+    if "protocol error" in low or "version mismatch" in low or "несовместим" in low:
+        return "VERSION_MISMATCH"
+    if "permission denied" in low or "eacces" in low or "read-only file system" in low:
+        return "PERMISSION_DENIED"
+    if any(k in low for k in ("err_proxy", "err_tunnel", "socks", "proxy")):
+        return "PROXY_ERROR"
+    if any(k in low for k in ("timed out", "connectionerror", "dns", "name or service not known", "ssl", "http 5")):
+        return "NETWORK_ERROR"
+    if returncode in (-9, 137):
+        mem = _detect_memory_info()
+        if int(mem.get("effective_available_mb") or 9999) < 350 or int(mem.get("effective_limit_mb") or 9999) <= 600:
+            return "OUT_OF_MEMORY"
+    return "LAUNCH_FAILED"
+
+def _collect_environment_diagnostics(extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    mem = _detect_memory_info()
+    pw_ver = _get_playwright_version_str()
+    expected = _get_playwright_expected_browsers()
+    linux_env = _detect_linux_env() if sys.platform.startswith("linux") else {}
+    with _playwright_state_lock:
+        st_launcher = str(_playwright_state.get("launcher") or "")
+        st_cr_ver = str(_playwright_state.get("chromium_version") or "")
+        st_exe = str(_playwright_state.get("executable_path") or "")
+        st_err_code = str(_playwright_state.get("error_code") or "")
+    diag: dict[str, Any] = {
+        "os": linux_env.get("pretty_name") if linux_env else f"{platform.system()} {platform.release()}",
+        "arch": linux_env.get("arch") if linux_env else platform.machine(),
+        "libc": f"{linux_env.get('libc', '')} {linux_env.get('libc_version', '')}".strip() if linux_env else "",
+        "container": bool(mem.get("is_container")),
+        "cgroup_v": int(mem.get("cgroup_version") or 0),
+        "ram_avail_mb": int(mem.get("effective_available_mb") or 0),
+        "ram_limit_mb": int(mem.get("effective_limit_mb") or 0),
+        "ram_host_mb": int(mem.get("host_total_mb") or 0),
+        "cgroup_oom_kills": int(mem.get("cgroup_oom_kills") or 0),
+        "is_root": bool(hasattr(os, "geteuid") and os.geteuid() == 0),
+        "adaptive_workers": _effective_max_workers(None, mem_info=mem),
+        "playwright_ver": pw_ver or "none",
+        "expected_rev": (expected.get("chromium-headless-shell") or expected.get("chromium") or {}).get("revision", ""),
+        "launcher": st_launcher,
+        "chromium_ver": st_cr_ver,
+        "browser_path": st_exe,
+        "portable_lib_dirs": len(_collect_portable_linux_lib_dirs()),
+        "error_code": st_err_code,
+    }
+    if extra:
+        for k, v in extra.items():
+            diag[k] = v
+    return diag
+
+def _log_environment_diagnostics(level: int = logging.INFO, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    diag = _collect_environment_diagnostics(extra=extra)
+    parts = [
+        f"os={diag['os']}",
+        f"arch={diag['arch']}",
+        f"container={diag['container']}(cgv{diag['cgroup_v']})",
+        f"ram={diag['ram_avail_mb']}/{diag['ram_limit_mb']}MB(host={diag['ram_host_mb']}MB)",
+        f"oom_kills={diag['cgroup_oom_kills']}",
+        f"root={diag['is_root']}",
+        f"workers_cap={diag['adaptive_workers']}",
+        f"pw={diag['playwright_ver']}(rev={diag['expected_rev'] or '?'})",
+    ]
+    if diag.get("libc"):
+        parts.append(f"libc={diag['libc']}")
+    if diag.get("launcher"):
+        parts.append(f"launcher={diag['launcher']}")
+    if diag.get("chromium_ver"):
+        parts.append(f"chromium={diag['chromium_ver']}")
+    if diag.get("browser_path"):
+        parts.append(f"exe={diag['browser_path']}")
+    if diag.get("portable_lib_dirs"):
+        parts.append(f"portable_libs={diag['portable_lib_dirs']}")
+    if diag.get("error_code"):
+        parts.append(f"err_code={diag['error_code']}")
+    logger.log(level, f"{LP} diag: " + " | ".join(parts))
+    return diag
+
+def _build_launch_candidates(verified_strategy: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _add(item: dict[str, Any]) -> None:
+        key = f"{item.get('kind')}:{item.get('channel') or ''}:{item.get('executable_path') or ''}"
+        if key not in seen_keys:
+            seen_keys.add(key)
+            candidates.append(item)
+
+    expected = _get_playwright_expected_browsers()
+    mem = _detect_memory_info()
+    eff_limit = int(mem.get("effective_limit_mb") or 0)
+    eff_avail = int(mem.get("effective_available_mb") or 0)
+    prefer_full_for_cf = (eff_limit == 0 or eff_limit > 900) and (eff_avail == 0 or eff_avail > 500)
+    entries = _find_playwright_chromium_entries(prefer_headless=(not prefer_full_for_cf))
+    has_matched_hs = any(e["kind"] == "headless_shell" and e["matches_expected"] for e in entries)
+    has_matched_full = any(e["kind"] == "chromium" and e["matches_expected"] for e in entries)
+
+    if isinstance(verified_strategy, Mapping) and verified_strategy.get("kind"):
+        v_kind = str(verified_strategy.get("kind"))
+        v_exe = str(verified_strategy.get("executable_path") or "")
+        skip_stale_hs = bool(prefer_full_for_cf and v_kind == "bundled_headless_shell" and (has_matched_full or "chromium" in expected))
+        if not skip_stale_hs and (not v_exe or _is_usable_executable(Path(v_exe))):
+            _add(
+                {
+                    "label": str(verified_strategy.get("label") or v_kind),
+                    "kind": v_kind,
+                    "channel": str(verified_strategy.get("channel") or ""),
+                    "executable_path": v_exe,
+                }
+            )
+
+    if prefer_full_for_cf:
+        if has_matched_full or "chromium" in expected or not expected:
+            _add({"label": "channel=chromium", "kind": "channel", "channel": "chromium", "executable_path": ""})
+        if "chromium-headless-shell" in expected or has_matched_hs or not expected:
+            _add({"label": "bundled_headless_shell", "kind": "bundled_headless_shell", "channel": "", "executable_path": ""})
+    else:
+        if "chromium-headless-shell" in expected or has_matched_hs or not expected:
+            _add({"label": "bundled_headless_shell", "kind": "bundled_headless_shell", "channel": "", "executable_path": ""})
+        if has_matched_full or "chromium" in expected or not expected:
+            _add({"label": "channel=chromium", "kind": "channel", "channel": "chromium", "executable_path": ""})
+
+    for ent in entries:
+        if ent["matches_expected"]:
+            _add(
+                {
+                    "label": f"cache:{ent['kind']}-{ent['revision']}",
+                    "kind": "executable",
+                    "channel": "",
+                    "executable_path": ent["path"],
+                }
+            )
+            if len(candidates) >= 4:
+                break
+
+    sys_exe = _find_system_chromium_executable()
+    if sys_exe:
+        _add({"label": f"system:{os.path.basename(sys_exe)}", "kind": "executable", "channel": "", "executable_path": sys_exe})
+
+    if len(candidates) < 4:
+        for ent in entries:
+            if not ent["matches_expected"]:
+                _add(
+                    {
+                        "label": f"cache_fallback:{ent['kind']}-{ent['revision']}",
+                        "kind": "executable",
+                        "channel": "",
+                        "executable_path": ent["path"],
+                    }
+                )
+                break
+
+    return candidates[:4]
+
+def _probe_chromium_launch(
+    candidates: list[dict[str, Any]] | None = None,
+    force_no_sandbox: bool = False,
+) -> dict[str, Any]:
+    try:
+        import playwright.sync_api
     except Exception as e:
-        return False, "", f"Библиотека playwright не установлена: {_clean_playwright_error(e)}"
+        return {
+            "ok": False,
+            "label": "",
+            "strategy": None,
+            "chromium_version": "",
+            "executable_path": "",
+            "sandbox_disabled": False,
+            "error_code": "MISSING_PACKAGE",
+            "error": f"Библиотека playwright не установлена: {_clean_playwright_error(e)}",
+            "returncode": 0,
+            "oom_confirmed": False,
+        }
 
     _configure_playwright_env()
+    mem_before = _detect_memory_info()
+    oom_before = int(mem_before.get("cgroup_oom_kills") or 0)
+    eff_limit = int(mem_before.get("effective_limit_mb") or 0)
+    per_attempt_sec = 20 if (0 < eff_limit <= 1536) else 15
+    cand_list = list(candidates) if candidates is not None else _build_launch_candidates(_get_verified_launch_strategy())
+    if not cand_list:
+        cand_list = [{"label": "bundled_headless_shell", "kind": "bundled_headless_shell", "channel": "", "executable_path": ""}]
 
-    def _run_probe() -> tuple[bool, str, str]:
-        try:
-            with sync_playwright() as p:
-                base_kwargs: dict[str, Any] = {
-                    "headless": True,
-                    "args": list(_CHROMIUM_LAUNCH_ARGS),
-                    "timeout": 20000,
-                }
-                if sys.platform.startswith("linux") and _collect_portable_linux_lib_dirs():
-                    base_kwargs["env"] = _get_chromium_launch_env()
-                attempts: list[tuple[str, dict[str, Any]]] = [
-                    ("channel=chrome", {**base_kwargs, "channel": "chrome"}),
-                    ("channel=chromium", {**base_kwargs, "channel": "chromium"}),
-                    ("bundled_headless_shell", dict(base_kwargs)),
-                ]
-                sys_exe = _find_system_chromium_executable()
-                if sys_exe:
-                    attempts.append((f"system:{sys_exe}", {**base_kwargs, "executable_path": sys_exe}))
-                for pw_exe in _find_playwright_chromium_executables():
-                    attempts.append((f"cache:{pw_exe}", {**base_kwargs, "executable_path": pw_exe}))
+    launch_args = _build_chromium_launch_args(force_no_sandbox=force_no_sandbox)
+    sandbox_disabled = "--no-sandbox" in launch_args
+    outer_timeout = min(110, len(cand_list) * per_attempt_sec + 20)
 
-                last_err = ""
-                for label, kw in attempts:
-                    browser = None
-                    try:
-                        browser = p.chromium.launch(**kw)
-                        try:
-                            browser.close()
-                        except Exception:
-                            pass
-                        return True, label, ""
-                    except Exception as e_try:
-                        last_err = _clean_playwright_error(e_try)
-                        if browser is not None:
-                            try:
-                                browser.close()
-                            except Exception:
-                                pass
-                return False, "", last_err or "Не найден рабочий браузер Chromium"
-        except Exception as e_outer:
-            return False, "", _clean_playwright_error(e_outer)
+    probe_cfg = {
+        "args": launch_args,
+        "timeout_ms": per_attempt_sec * 1000,
+        "candidates": cand_list,
+    }
+    probe_script = (
+        "import json, sys\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "cfg = json.loads(sys.argv[1])\n"
+        "base = {'headless': True, 'args': cfg['args'], 'timeout': cfg['timeout_ms']}\n"
+        "last_err = ''\n"
+        "try:\n"
+        "    with sync_playwright() as p:\n"
+        "        for cand in cfg['candidates']:\n"
+        "            kw = dict(base)\n"
+        "            if cand.get('channel'):\n"
+        "                kw['channel'] = cand['channel']\n"
+        "            if cand.get('executable_path'):\n"
+        "                kw['executable_path'] = cand['executable_path']\n"
+        "            b = None\n"
+        "            ctx = None\n"
+        "            pg = None\n"
+        "            try:\n"
+        "                b = p.chromium.launch(**kw)\n"
+        "                cr_ver = str(getattr(b, 'version', '') or '')\n"
+        "                ctx = b.new_context(viewport={'width': 1280, 'height': 800}, locale='en-US')\n"
+        "                pg = ctx.new_page()\n"
+        "                pg.set_default_timeout(cfg['timeout_ms'])\n"
+        "                pg.set_content('<!doctype html><html><body><div id=\"ok\">erc</div></body></html>')\n"
+        "                js_res = pg.evaluate('() => ({ sum: 2 + 2, text: document.getElementById(\"ok\")?.textContent || \"\" })')\n"
+        "                if not isinstance(js_res, dict) or js_res.get('sum') != 4 or js_res.get('text') != 'erc':\n"
+        "                    raise RuntimeError('JS verification failed')\n"
+        "                pg.close()\n"
+        "                pg = None\n"
+        "                ctx.close()\n"
+        "                ctx = None\n"
+        "                b.close()\n"
+        "                b = None\n"
+        "                exe_path = cand.get('executable_path') or str(getattr(p.chromium, 'executable_path', '') or '')\n"
+        "                print('ERC_PROBE_OK:' + json.dumps({\n"
+        "                    'ok': True,\n"
+        "                    'label': cand.get('label') or 'chromium',\n"
+        "                    'strategy': cand,\n"
+        "                    'chromium_version': cr_ver,\n"
+        "                    'executable_path': exe_path,\n"
+        "                }))\n"
+        "                sys.exit(0)\n"
+        "            except Exception as e:\n"
+        "                last_err = str(e)\n"
+        "                for obj in (pg, ctx, b):\n"
+        "                    if obj is not None:\n"
+        "                        try:\n"
+        "                            obj.close()\n"
+        "                        except Exception:\n"
+        "                            pass\n"
+        "except Exception as e_out:\n"
+        "    last_err = str(e_out)\n"
+        "print('ERC_PROBE_FAIL:' + json.dumps({'ok': False, 'error': last_err[:2000]}))\n"
+        "sys.exit(2)\n"
+    )
 
+    env = _get_chromium_launch_env()
+    popen_kw: dict[str, Any] = {
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if not sys.platform.startswith("win"):
+        popen_kw["start_new_session"] = True
+
+    proc = None
     try:
-        asyncio.get_running_loop()
-        in_loop = True
-    except RuntimeError:
-        in_loop = False
+        proc = subprocess.Popen([sys.executable, "-c", probe_script, json.dumps(probe_cfg)], **popen_kw)
+        stdout_txt, stderr_txt = proc.communicate(timeout=outer_timeout)
+        rc = int(proc.returncode or 0)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                if not sys.platform.startswith("win"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+        return {
+            "ok": False,
+            "label": "",
+            "strategy": None,
+            "chromium_version": "",
+            "executable_path": "",
+            "sandbox_disabled": sandbox_disabled,
+            "error_code": "LAUNCH_FAILED",
+            "error": f"Таймаут функциональной проверки Chromium ({outer_timeout} сек).",
+            "returncode": -1,
+            "oom_confirmed": False,
+        }
+    except Exception as e_sub:
+        return {
+            "ok": False,
+            "label": "",
+            "strategy": None,
+            "chromium_version": "",
+            "executable_path": "",
+            "sandbox_disabled": sandbox_disabled,
+            "error_code": "LAUNCH_FAILED",
+            "error": _clean_playwright_error(e_sub),
+            "returncode": -1,
+            "oom_confirmed": False,
+        }
 
-    if not in_loop:
-        return _run_probe()
+    mem_after = _detect_memory_info()
+    oom_after = int(mem_after.get("cgroup_oom_kills") or 0)
+    oom_confirmed = oom_after > oom_before
 
-    box: list[tuple[bool, str, str]] = []
+    for line in reversed((stdout_txt or "").splitlines()):
+        s = line.strip()
+        if s.startswith("ERC_PROBE_OK:"):
+            try:
+                data = json.loads(s[len("ERC_PROBE_OK:"):])
+                return {
+                    "ok": True,
+                    "label": str(data.get("label") or "chromium"),
+                    "strategy": data.get("strategy"),
+                    "chromium_version": str(data.get("chromium_version") or ""),
+                    "executable_path": str(data.get("executable_path") or ""),
+                    "sandbox_disabled": sandbox_disabled,
+                    "error_code": "",
+                    "error": "",
+                    "returncode": 0,
+                    "oom_confirmed": False,
+                }
+            except Exception:
+                return {
+                    "ok": True,
+                    "label": "chromium",
+                    "strategy": cand_list[0],
+                    "chromium_version": "",
+                    "executable_path": "",
+                    "sandbox_disabled": sandbox_disabled,
+                    "error_code": "",
+                    "error": "",
+                    "returncode": 0,
+                    "oom_confirmed": False,
+                }
+        if s.startswith("ERC_PROBE_FAIL:"):
+            try:
+                data = json.loads(s[len("ERC_PROBE_FAIL:"):])
+                err_clean = _clean_playwright_error(data.get("error") or stderr_txt)
+            except Exception:
+                err_clean = _clean_playwright_error(stderr_txt or s)
+            if not sandbox_disabled and sys.platform.startswith("linux") and any(
+                tok in err_clean.lower() for tok in ("sandbox", "suid", "user namespaces", "setuid", "zygote")
+            ):
+                return _probe_chromium_launch(candidates=cand_list, force_no_sandbox=True)
+            err_code = _classify_playwright_failure(err_clean, returncode=rc, oom_confirmed=oom_confirmed)
+            return {
+                "ok": False,
+                "label": "",
+                "strategy": None,
+                "chromium_version": "",
+                "executable_path": "",
+                "sandbox_disabled": sandbox_disabled,
+                "error_code": err_code,
+                "error": err_clean,
+                "returncode": rc,
+                "oom_confirmed": oom_confirmed,
+            }
 
-    def _t() -> None:
-        box.append(_run_probe())
+    if oom_confirmed:
+        err_msg = (
+            f"Подтверждён cgroup OOM-kill при запуске Chromium (oom_kills={oom_after}, "
+            f"доступно {mem_before.get('effective_available_mb', 0)}/{mem_before.get('effective_limit_mb', 0)} МБ)."
+        )
+        return {
+            "ok": False,
+            "label": "",
+            "strategy": None,
+            "chromium_version": "",
+            "executable_path": "",
+            "sandbox_disabled": sandbox_disabled,
+            "error_code": "OUT_OF_MEMORY",
+            "error": err_msg,
+            "returncode": rc,
+            "oom_confirmed": True,
+        }
 
-    th = threading.Thread(target=_t, daemon=True)
-    th.start()
-    th.join(timeout=35.0)
-    if box:
-        return box[0]
-    return False, "", "Таймаут проверки запуска Chromium"
+    if rc in (-9, 137):
+        err_code = _classify_playwright_failure(f"killed (code {rc})", returncode=rc, oom_confirmed=False)
+        err_msg = (
+            f"Дочерний процесс проверки Chromium был прерван сигналом SIGKILL (код {rc}). "
+            f"Доступно RAM: {mem_before.get('effective_available_mb', 0)}/{mem_before.get('effective_limit_mb', 0)} МБ."
+        )
+        return {
+            "ok": False,
+            "label": "",
+            "strategy": None,
+            "chromium_version": "",
+            "executable_path": "",
+            "sandbox_disabled": sandbox_disabled,
+            "error_code": err_code,
+            "error": err_msg,
+            "returncode": rc,
+            "oom_confirmed": False,
+        }
+
+    combined = ((stderr_txt or "") + "\n" + (stdout_txt or "")).strip()
+    err_clean = _clean_playwright_error(combined or f"Проверка Chromium завершилась с кодом {rc}")
+    err_code = _classify_playwright_failure(err_clean, returncode=rc, oom_confirmed=oom_confirmed)
+    return {
+        "ok": False,
+        "label": "",
+        "strategy": None,
+        "chromium_version": "",
+        "executable_path": "",
+        "sandbox_disabled": sandbox_disabled,
+        "error_code": err_code,
+        "error": err_clean,
+        "returncode": rc,
+        "oom_confirmed": oom_confirmed,
+    }
 
 def _ensure_playwright_ready(force: bool = False) -> bool:
     with _playwright_setup_lock:
         _set_playwright_state(checking=True)
         try:
+            now_ts = time.time()
+            mem_info = _detect_memory_info()
+            guard = _read_probe_guard()
+            prior_crashes = 0
+            if force:
+                _clear_probe_guard()
+                guard = {}
+                with _playwright_state_lock:
+                    _playwright_state["reinstall_attempts"] = 0
+            elif guard:
+                guard_ts = float(guard.get("ts") or 0.0)
+                guard_age = max(0.0, now_ts - guard_ts)
+                cur_boot = _read_linux_boot_id()
+                prev_boot = str(guard.get("boot_id") or "")
+                boot_changed = bool(cur_boot and prev_boot and cur_boot != prev_boot)
+                cur_oom = int(mem_info.get("cgroup_oom_kills") or 0)
+                prev_oom = int(guard.get("oom_kills_before") or 0)
+                real_oom_happened = (cur_oom > prev_oom) or bool(guard.get("oom_confirmed"))
+
+                if boot_changed or guard_age > 1800.0:
+                    logger.info(
+                        f"{LP} Обнаружен незакрытый файл проверки после штатной перезагрузки/таймаута "
+                        f"(boot_changed={boot_changed}, age={int(guard_age)}с) — сбрасываем guard и продолжаем проверку."
+                    )
+                    _clear_probe_guard()
+                    guard = {}
+                elif guard.get("in_progress") or guard.get("blocked"):
+                    prior_crashes = int(guard.get("crashes") or 1)
+                    stage = str(guard.get("stage") or "probe")
+                    if prior_crashes >= 2 or (real_oom_happened and guard_age < 600.0):
+                        _write_probe_guard(stage=stage, crashes=prior_crashes, blocked=True, oom_confirmed=real_oom_happened)
+                        err_code = "OUT_OF_MEMORY" if real_oom_happened else "LAUNCH_FAILED"
+                        crash_msg = (
+                            f"Обнаружен циклический аварийный перезапуск при проверке Chromium "
+                            f"({'подтверждён cgroup OOM' if real_oom_happened else 'аварийное завершение процесса'}, "
+                            f"stage={stage}, повторов={prior_crashes}, RAM={mem_info.get('effective_available_mb', 0)}/{mem_info.get('effective_limit_mb', 0)} МБ). "
+                            "Автопроверка приостановлена на 30 минут, чтобы не перезагружать бота. "
+                            "Вы можете запустить проверку вручную в «Обслуживание»."
+                        )
+                        logger.error(f"{LP} {crash_msg}")
+                        _set_playwright_state(checked=True, checking=False, ready=False, error=crash_msg, error_code=err_code, launcher="", clear_verified_strategy=True)
+                        _log_environment_diagnostics(logging.ERROR)
+                        return False
+                    logger.warning(
+                        f"{LP} Предыдущая проверка Chromium не завершилась (stage={stage}, age={int(guard_age)}с). "
+                        "Выполняем одну контролируемую повторную проверку."
+                    )
+
             pkg_ok, pkg_err = _install_playwright_package()
             if not pkg_ok:
                 logger.error(f"{LP} {pkg_err}")
-                _set_playwright_state(checked=True, checking=False, ready=False, error=pkg_err, launcher="")
+                _set_playwright_state(checked=True, checking=False, ready=False, error=pkg_err, error_code="MISSING_PACKAGE", launcher="", clear_verified_strategy=True)
+                _log_environment_diagnostics(logging.ERROR)
                 return False
 
             is_linux = sys.platform.startswith("linux")
+            linux_env = _detect_linux_env() if is_linux else {}
             pw_ver = _get_playwright_version_str()
+            expected_browsers = _get_playwright_expected_browsers()
+            expected_rev = (expected_browsers.get("chromium-headless-shell") or expected_browsers.get("chromium") or {}).get("revision", "")
+
             marker_data: dict[str, Any] = {}
             if os.path.exists(_PLAYWRIGHT_READY_MARKER):
                 try:
@@ -1027,32 +2295,110 @@ def _ensure_playwright_ready(force: bool = False) -> bool:
 
             marker_matches = bool(
                 marker_data
+                and bool(marker_data.get("launch_verified"))
                 and (not pw_ver or marker_data.get("playwright_version") == pw_ver)
-                and bool(marker_data.get("headless_shell_checked"))
+                and (not expected_rev or not marker_data.get("expected_revision") or marker_data.get("expected_revision") == expected_rev)
             )
-            exes = _find_playwright_chromium_executables()
-            has_headless_shell = any("headless" in os.path.basename(p).lower() or "headless_shell" in p.lower() for p in exes)
-            has_full_chromium = any("headless" not in os.path.basename(p).lower() and "headless_shell" not in p.lower() for p in exes)
-            has_binary = (has_headless_shell or has_full_chromium or bool(_find_system_chromium_executable()))
+            saved_strategy = marker_data.get("verified_strategy") if (marker_matches and isinstance(marker_data.get("verified_strategy"), dict)) else None
+            if saved_strategy:
+                _set_playwright_state(verified_strategy=saved_strategy)
+
+            entries = _find_playwright_chromium_entries(prefer_headless=True)
+            has_matched_binary = any(e["matches_expected"] for e in entries) or (not expected_rev and bool(entries))
+            has_any_binary = bool(entries) or bool(_find_system_chromium_executable())
+            version_mismatch_detected = bool(expected_rev and entries and not has_matched_binary)
 
             with _playwright_state_lock:
                 already_verified = bool(_playwright_state.get("checked") and _playwright_state.get("ready"))
+                reinstall_attempts = int(_playwright_state.get("reinstall_attempts") or 0)
+                last_reinstall_ts = float(_playwright_state.get("last_reinstall_ts") or 0.0)
 
-            if not force and has_binary and marker_matches and (marker_data.get("deps_ok") or not is_linux):
-                if already_verified:
-                    _set_playwright_state(checking=False)
-                    return True
-                launch_ok, launcher, launch_err = _probe_chromium_launch()
-                if launch_ok:
-                    logger.info(f"{LP} Playwright/Chromium готов к работе ({launcher}).")
-                    _set_playwright_state(checked=True, checking=False, ready=True, error="", launcher=launcher)
-                    return True
-                logger.warning(f"{LP} Проверка запуска Chromium не пройдена ({launch_err}), запускаем переустановку...")
+            def _save_ready_marker(probe_res: dict[str, Any], deps_flag: bool, portable_flag: bool) -> None:
+                try:
+                    os.makedirs(STORAGE_DIR, exist_ok=True)
+                    with open(_PLAYWRIGHT_READY_MARKER, "w", encoding="utf-8") as f_m:
+                        json.dump(
+                            {
+                                "platform": sys.platform,
+                                "playwright_version": pw_ver,
+                                "expected_revision": expected_rev,
+                                "headless_shell_checked": True,
+                                "launch_verified": True,
+                                "launcher": probe_res.get("label") or "chromium",
+                                "chromium_version": probe_res.get("chromium_version") or "",
+                                "executable_path": probe_res.get("executable_path") or "",
+                                "verified_strategy": probe_res.get("strategy"),
+                                "sandbox_disabled": bool(probe_res.get("sandbox_disabled")),
+                                "portable_libs": portable_flag,
+                                "installed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "deps_ok": deps_flag,
+                            },
+                            f_m,
+                            indent=2,
+                        )
+                except Exception:
+                    pass
+
+            def _commit_probe_success(probe_res: dict[str, Any], portable_flag: bool) -> bool:
+                _save_ready_marker(probe_res, True, portable_flag)
+                _set_playwright_state(
+                    checked=True,
+                    checking=False,
+                    ready=True,
+                    error="",
+                    error_code="",
+                    launcher=probe_res.get("label") or "chromium",
+                    chromium_version=probe_res.get("chromium_version") or "",
+                    executable_path=probe_res.get("executable_path") or "",
+                    verified_strategy=probe_res.get("strategy"),
+                    sandbox_disabled=bool(probe_res.get("sandbox_disabled")),
+                    portable_libs=portable_flag,
+                )
+                _log_environment_diagnostics(logging.INFO)
+                logger.info(
+                    f"{LP} Функциональная проверка Chromium пройдена "
+                    f"({probe_res.get('label')}, v{probe_res.get('chromium_version') or '?'}"
+                    f"{', portable_libs' if portable_flag else ''}). Плагин готов к работе."
+                )
+                return True
+
+            def _guarded_probe(stage: str, cand_list: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                _write_probe_guard(stage=stage, crashes=prior_crashes + 1, blocked=False)
+                try:
+                    return _probe_chromium_launch(candidates=cand_list)
+                finally:
+                    _clear_probe_guard()
+
+            if not force and has_any_binary and already_verified and marker_matches:
+                _set_playwright_state(checking=False)
+                return True
+
+            deps_initial = _inspect_linux_binary_deps() if (is_linux and has_any_binary) else {"missing_so": [], "abi_incompatible": []}
+            if not force and has_any_binary and not deps_initial["missing_so"] and not deps_initial["abi_incompatible"] and not version_mismatch_detected:
+                probe_res = _guarded_probe("startup_probe", _build_launch_candidates(saved_strategy))
+                if probe_res["ok"]:
+                    used_portable = bool(is_linux and _collect_portable_linux_lib_dirs())
+                    return _commit_probe_success(probe_res, used_portable)
+                if probe_res["error_code"] == "OUT_OF_MEMORY":
+                    logger.error(f"{LP} Браузер Chromium (Playwright) не готов ({probe_res['error_code']}): {probe_res['error']}")
+                    _set_playwright_state(
+                        checked=True,
+                        checking=False,
+                        ready=False,
+                        error=probe_res["error"],
+                        error_code=probe_res["error_code"],
+                        launcher="",
+                        clear_verified_strategy=True,
+                    )
+                    _log_environment_diagnostics(logging.ERROR)
+                    return False
+                logger.warning(f"{LP} Стартовая проверка Chromium не пройдена ({probe_res['error_code']}: {probe_res['error']}).")
 
             os.makedirs(STORAGE_DIR, exist_ok=True)
-            need_install = force or (not has_headless_shell and not has_full_chromium) or (not marker_matches)
-            binary_ok = (has_headless_shell or has_full_chromium) and not need_install
-            deps_ok = (not is_linux) or (bool(marker_data.get("deps_ok")) and not force)
+            can_auto_reinstall = force or (reinstall_attempts < _MAX_AUTO_REINSTALL_ATTEMPTS and (now_ts - last_reinstall_ts >= _AUTO_REINSTALL_COOLDOWN_SEC or last_reinstall_ts == 0.0))
+            need_install = force or (not has_matched_binary and not (is_linux and linux_env.get("is_alpine") and bool(_find_system_chromium_executable())))
+            binary_ok = has_matched_binary or (bool(_find_system_chromium_executable()) and is_linux and linux_env.get("is_alpine"))
+            deps_ok = (not is_linux) or (bool(marker_data.get("deps_ok")) and not force and not deps_initial["missing_so"] and not deps_initial["abi_incompatible"])
             last_install_err = ""
 
             def _run_pw_install(extra_env: dict[str, str] | None = None) -> bool:
@@ -1067,7 +2413,17 @@ def _ensure_playwright_ready(force: bool = False) -> bool:
                         env["XDG_CACHE_HOME"] = local_cache
                     except Exception:
                         pass
-                for targets in (["chromium", "chromium-headless-shell"], ["chromium"]):
+                target_sets: list[list[str]] = []
+                eff_lim_inst = int(mem_info.get("effective_limit_mb") or 0)
+                if "chromium-headless-shell" in expected_browsers or not expected_browsers:
+                    if 0 < eff_lim_inst <= 900:
+                        target_sets.append(["chromium-headless-shell"])
+                        target_sets.append(["chromium", "chromium-headless-shell"])
+                    else:
+                        target_sets.append(["chromium", "chromium-headless-shell"])
+                        target_sets.append(["chromium-headless-shell"])
+                target_sets.append(["chromium"])
+                for targets in target_sets:
                     try:
                         res = subprocess.run(
                             [sys.executable, "-m", "playwright", "install", *targets],
@@ -1091,119 +2447,147 @@ def _ensure_playwright_ready(force: bool = False) -> bool:
                         logger.warning(f"{LP} playwright install {' '.join(targets)} завершился с ошибкой: {inst_err}")
                 return False
 
-            if need_install:
-                _configure_playwright_env()
-                print(f"{LP} Установка браузера Chromium для Playwright (первый запуск, займёт 1-2 мин)...")
-                logger.info(f"{LP} Автоустановка Playwright Chromium + chromium-headless-shell (PLAYWRIGHT_BROWSERS_PATH={os.environ.get('PLAYWRIGHT_BROWSERS_PATH', 'default')})...")
-                if _run_pw_install():
-                    binary_ok = True
-                    print(f"{LP} Браузер Chromium для Playwright успешно установлен.")
-                    logger.info(f"{LP} Браузер Chromium для Playwright успешно установлен.")
+            if need_install and can_auto_reinstall:
+                if is_linux and linux_env.get("is_alpine"):
+                    logger.warning(f"{LP} {linux_env.get('unsupported_reason')}")
                 else:
-                    try:
-                        os.makedirs(_PLAYWRIGHT_LOCAL_BROWSERS_DIR, exist_ok=True)
-                        logger.warning(f"{LP} Пробуем установить Chromium в локальную папку плагина: {_PLAYWRIGHT_LOCAL_BROWSERS_DIR}")
-                        if _run_pw_install({"PLAYWRIGHT_BROWSERS_PATH": _PLAYWRIGHT_LOCAL_BROWSERS_DIR}):
-                            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = _PLAYWRIGHT_LOCAL_BROWSERS_DIR
-                            binary_ok = True
-                            logger.info(f"{LP} Chromium успешно установлен в {_PLAYWRIGHT_LOCAL_BROWSERS_DIR}.")
-                    except Exception as e_loc:
-                        last_install_err = _clean_playwright_error(e_loc)
-                        logger.error(f"{LP} Ошибка локальной автоустановки Chromium: {e_loc}")
-
-            if is_linux and not deps_ok:
-                print(f"{LP} Установка системных зависимостей Chromium для Linux (playwright install-deps chromium)...")
-                logger.info(f"{LP} Автоустановка системных зависимостей Playwright для Linux...")
-                is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-                cmd = [sys.executable, "-m", "playwright", "install-deps", "chromium"]
-                if not is_root and shutil.which("sudo"):
-                    cmd = ["sudo", "-n", *cmd]
-                try:
-                    res_deps = subprocess.run(
-                        cmd,
-                        timeout=360,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                    )
-                    if res_deps.returncode == 0:
-                        deps_ok = True
-                        print(f"{LP} Системные зависимости Chromium для Linux успешно установлены.")
-                        logger.info(f"{LP} Системные зависимости Chromium для Linux успешно установлены.")
+                    with _playwright_state_lock:
+                        _playwright_state["reinstall_attempts"] = int(_playwright_state.get("reinstall_attempts") or 0) + 1
+                        _playwright_state["last_reinstall_ts"] = time.time()
+                    _configure_playwright_env()
+                    print(f"{LP} Установка браузера Chromium для Playwright (первый запуск, займёт 1-2 мин)...")
+                    logger.info(f"{LP} Автоустановка Playwright Chromium (PLAYWRIGHT_BROWSERS_PATH={os.environ.get('PLAYWRIGHT_BROWSERS_PATH', 'default')})...")
+                    if _run_pw_install():
+                        binary_ok = True
+                        print(f"{LP} Браузер Chromium для Playwright успешно установлен.")
+                        logger.info(f"{LP} Браузер Chromium для Playwright успешно установлен.")
                     else:
-                        detail = ((res_deps.stderr or "") + "\n" + (res_deps.stdout or "")).strip()
-                        detail_short = " | ".join(line.strip() for line in detail.splitlines() if line.strip())[-240:]
-                        logger.warning(
-                            f"{LP} Не удалось автоматически установить системные зависимости Linux (код {res_deps.returncode}: {detail_short or 'нет прав root'}). "
-                            f"Если Chromium не запустится, выполните вручную от root: {sys.executable} -m playwright install-deps chromium"
-                        )
-                except Exception as e:
-                    logger.warning(
-                        f"{LP} Не удалось автоматически установить системные зависимости Linux ({e}). "
-                        f"Если Chromium не запустится, выполните вручную от root: {sys.executable} -m playwright install-deps chromium"
-                    )
+                        try:
+                            os.makedirs(_PLAYWRIGHT_LOCAL_BROWSERS_DIR, exist_ok=True)
+                            logger.warning(f"{LP} Пробуем установить Chromium в локальную папку плагина: {_PLAYWRIGHT_LOCAL_BROWSERS_DIR}")
+                            if _run_pw_install({"PLAYWRIGHT_BROWSERS_PATH": _PLAYWRIGHT_LOCAL_BROWSERS_DIR}):
+                                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = _PLAYWRIGHT_LOCAL_BROWSERS_DIR
+                                binary_ok = True
+                                logger.info(f"{LP} Chromium успешно установлен в {_PLAYWRIGHT_LOCAL_BROWSERS_DIR}.")
+                        except Exception as e_loc:
+                            last_install_err = _clean_playwright_error(e_loc)
+                            logger.error(f"{LP} Ошибка локальной автоустановки Chromium: {e_loc}")
+            elif need_install and not can_auto_reinstall:
+                logger.warning(f"{LP} Достигнут лимит автоматических переустановок Chromium ({_MAX_AUTO_REINSTALL_ATTEMPTS}); ожидание ручного запуска.")
 
             if not binary_ok:
                 binary_ok = _has_playwright_chromium_binary()
 
-            launch_ok, launcher, launch_err = _probe_chromium_launch()
-            used_portable_libs = bool(sys.platform.startswith("linux") and _collect_portable_linux_lib_dirs())
-
-            if not launch_ok and is_linux and binary_ok:
-                try:
-                    extracted_n, remaining_missing = _install_portable_linux_chromium_libs()
-                    if extracted_n > 0 or _collect_portable_linux_lib_dirs():
-                        used_portable_libs = True
-                        launch_ok, launcher, launch_err = _probe_chromium_launch()
-                        if launch_ok:
+            deps_now = _inspect_linux_binary_deps() if (is_linux and binary_ok) else {"missing_so": [], "abi_incompatible": []}
+            if is_linux and not deps_ok and not linux_env.get("is_alpine") and not deps_now["abi_incompatible"] and (deps_now["missing_so"] or force):
+                is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+                can_try_sys_deps = is_root
+                if not is_root and shutil.which("sudo"):
+                    try:
+                        chk = subprocess.run(["sudo", "-n", "true"], timeout=5, capture_output=True)
+                        can_try_sys_deps = chk.returncode == 0
+                    except Exception:
+                        can_try_sys_deps = False
+                if can_try_sys_deps:
+                    print(f"{LP} Установка системных зависимостей Chromium для Linux (playwright install-deps chromium)...")
+                    logger.info(f"{LP} Автоустановка системных зависимостей Playwright для Linux...")
+                    cmd = [sys.executable, "-m", "playwright", "install-deps", "chromium"]
+                    if not is_root:
+                        cmd = ["sudo", "-n", *cmd]
+                    try:
+                        res_deps = subprocess.run(
+                            cmd,
+                            timeout=360,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                        )
+                        if res_deps.returncode == 0:
                             deps_ok = True
-                    if not launch_ok and remaining_missing:
-                        missing_str = ", ".join(remaining_missing[:8])
-                        launch_err = f"{launch_err} | Отсутствуют .so: {missing_str}"
+                            print(f"{LP} Системные зависимости Chromium для Linux успешно установлены.")
+                            logger.info(f"{LP} Системные зависимости Chromium для Linux успешно установлены.")
+                        else:
+                            detail = ((res_deps.stderr or "") + "\n" + (res_deps.stdout or "")).strip()
+                            detail_short = " | ".join(line.strip() for line in detail.splitlines() if line.strip())[-240:]
+                            logger.warning(
+                                f"{LP} Системный install-deps завершился с кодом {res_deps.returncode} ({detail_short or 'ошибка apt'}), переходим к проверке/переносимым библиотекам."
+                            )
+                    except Exception as e:
+                        logger.warning(f"{LP} Ошибка install-deps ({e}), переходим к проверке/переносимым библиотекам.")
+
+            probe_res = _guarded_probe("post_install_probe", _build_launch_candidates(saved_strategy))
+            used_portable_libs = bool(is_linux and _collect_portable_linux_lib_dirs())
+
+            if not probe_res["ok"] and is_linux and binary_ok and probe_res["error_code"] not in ("OUT_OF_MEMORY", "ABI_INCOMPATIBLE"):
+                try:
+                    _write_probe_guard(stage="portable_libs", crashes=prior_crashes + 1, blocked=False)
+                    try:
+                        port_res = _install_portable_linux_chromium_libs()
+                    finally:
+                        _clear_probe_guard()
+                    if port_res["extracted"] > 0 or _collect_portable_linux_lib_dirs():
+                        used_portable_libs = True
+                        probe_res = _guarded_probe("post_portable_probe", _build_launch_candidates(saved_strategy))
+                    if not probe_res["ok"]:
+                        if port_res.get("error"):
+                            probe_res["error"] = f"{probe_res['error']} | {port_res['error']}"
+                            if port_res.get("error_code"):
+                                probe_res["error_code"] = port_res["error_code"]
+                        elif port_res.get("missing_so"):
+                            probe_res["error"] = f"{probe_res['error']} | Отсутствуют .so: {', '.join(port_res['missing_so'][:8])}"
+                            probe_res["error_code"] = "MISSING_LIBS"
                 except Exception as e_port:
                     logger.warning(f"{LP} Ошибка загрузки переносимых Linux-библиотек Chromium: {e_port}")
 
-            if launch_ok:
-                try:
-                    with open(_PLAYWRIGHT_READY_MARKER, "w", encoding="utf-8") as f_m:
-                        json.dump(
-                            {
-                                "platform": sys.platform,
-                                "playwright_version": pw_ver,
-                                "headless_shell_checked": True,
-                                "launch_verified": True,
-                                "launcher": launcher,
-                                "portable_libs": used_portable_libs,
-                                "installed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                "deps_ok": deps_ok,
-                            },
-                            f_m,
-                            indent=2,
-                        )
-                except Exception:
-                    pass
-                logger.info(f"{LP} Проверка запуска Chromium пройдена ({launcher}{', portable_libs' if used_portable_libs else ''}). Плагин готов к работе.")
-                _set_playwright_state(checked=True, checking=False, ready=True, error="", launcher=launcher)
-                return True
+            if probe_res["ok"]:
+                return _commit_probe_success(probe_res, used_portable_libs)
 
             try:
                 if os.path.exists(_PLAYWRIGHT_READY_MARKER):
                     os.remove(_PLAYWRIGHT_READY_MARKER)
             except Exception:
                 pass
-            if is_linux and not launch_ok:
-                rem = _find_missing_linux_shared_libs()
-                if rem and "Отсутствуют .so" not in (launch_err or ""):
-                    launch_err = f"{launch_err} | Отсутствуют .so: {', '.join(rem[:8])}"
-            reason = launch_err or last_install_err or "Chromium не установлен или не запускается"
-            logger.error(f"{LP} Браузер Chromium (Playwright) не готов: {reason}")
-            _set_playwright_state(checked=True, checking=False, ready=False, error=reason, launcher="")
+            if is_linux and not probe_res["ok"] and probe_res["error_code"] != "OUT_OF_MEMORY":
+                rem_deps = _inspect_linux_binary_deps()
+                if rem_deps["abi_incompatible"]:
+                    probe_res["error_code"] = "ABI_INCOMPATIBLE"
+                    if "GLIBC" not in probe_res["error"]:
+                        probe_res["error"] = f"{probe_res['error']} | ABI: {'; '.join(rem_deps['abi_incompatible'][:2])}"
+                elif rem_deps["missing_so"] and "Отсутствуют .so" not in (probe_res["error"] or ""):
+                    probe_res["error_code"] = "MISSING_LIBS"
+                    probe_res["error"] = f"{probe_res['error']} | Отсутствуют .so: {', '.join(rem_deps['missing_so'][:8])}"
+                elif linux_env.get("is_alpine") and linux_env.get("unsupported_reason") not in (probe_res["error"] or ""):
+                    probe_res["error_code"] = "ABI_INCOMPATIBLE"
+                    probe_res["error"] = linux_env["unsupported_reason"]
+            err_code = probe_res.get("error_code") or "LAUNCH_FAILED"
+            reason = probe_res.get("error") or last_install_err or "Chromium не установлен или не запускается"
+            logger.error(f"{LP} Браузер Chromium (Playwright) не готов [{err_code}]: {reason}")
+            _set_playwright_state(
+                checked=True,
+                checking=False,
+                ready=False,
+                error=reason,
+                error_code=err_code,
+                launcher="",
+                clear_verified_strategy=True,
+            )
+            _log_environment_diagnostics(logging.ERROR)
             return False
         except Exception as e_top:
             reason = _clean_playwright_error(e_top)
-            logger.error(f"{LP} Критическая ошибка проверки Playwright/Chromium: {reason}")
-            _set_playwright_state(checked=True, checking=False, ready=False, error=reason, launcher="")
+            err_code = _classify_playwright_failure(reason)
+            logger.error(f"{LP} Критическая ошибка проверки Playwright/Chromium [{err_code}]: {reason}")
+            _set_playwright_state(
+                checked=True,
+                checking=False,
+                ready=False,
+                error=reason,
+                error_code=err_code,
+                launcher="",
+                clear_verified_strategy=True,
+            )
+            _log_environment_diagnostics(logging.ERROR)
             return False
 
 class _CleanFileFormatter(logging.Formatter):
@@ -1277,7 +2661,7 @@ except Exception:
     tg_types = None
 
 NAME = "Epic Region Changer"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 DESCRIPTION = "Смена региона Epic Games"
 CREDITS = "@tinechelovec"
 UUID = "e2c1a904-8b1e-42c2-9e3f-6308daaf55e1"
@@ -1599,6 +2983,9 @@ class _LocalSocksToHttpBridge:
         self._ready = threading.Event()
         self._start_error: Exception | None = None
         self.local_port: int = 0
+        self.tunnels_ok: int = 0
+        self.tunnels_err: int = 0
+        self.last_error: str = ""
 
     @property
     def local_url(self) -> str:
@@ -1808,6 +3195,7 @@ class _LocalSocksToHttpBridge:
                     t_host, t_port = target, 443
 
                 u_reader, u_writer = await self._open_socks_tunnel(t_host, t_port)
+                self.tunnels_ok += 1
                 c_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await c_writer.drain()
             else:
@@ -1849,7 +3237,10 @@ class _LocalSocksToHttpBridge:
             t2 = asyncio.create_task(self._pipe(u_reader, c_writer))
             await asyncio.gather(t1, t2, return_exceptions=True)
         except Exception as exc:
-            logger.debug(f"[{NAME}] LocalSocksBridge error: {exc}")
+            self.tunnels_err += 1
+            self.last_error = _mask_proxy(str(exc))[:140]
+            if self.tunnels_err <= 3:
+                logger.warning(f"[{NAME}] LocalSocksBridge error (#{self.tunnels_err}): {self.last_error}")
             try:
                 c_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                 await c_writer.drain()
@@ -1863,15 +3254,147 @@ class _LocalSocksToHttpBridge:
                     except Exception:
                         pass
 
-async def _check_proxy_once(p_url: str, timeout: float = 8.0) -> tuple[bool, str]:
-    clean_p = _mask_proxy(p_url)
+_EPIC_DC_KEYWORDS = (
+    "digitalocean", "hetzner", "ovh", "linode", "akamai connected cloud",
+    "vultr", "amazon", "aws", "google cloud", "microsoft azure", "oracle cloud",
+    "contabo", "choopa", "m247", "datacamp", "cdn77", "cloudflare",
+    "mullvad", "nordvpn", "expressvpn", "surfshark", "proton", "tor exit",
+    "scaleway", "timeweb", "aeza", "selectel", "firstbyte", "beget",
+    "hostinger", "kamatera", "leaseweb", "packet", "upcloud", "ionos",
+    "hosting", "datacenter", "data center", "vps", "dedicated server",
+)
+
+def _evaluate_epic_proxy_signals(
+    *,
+    proxy_raw: str,
+    effective_url: str,
+    expected_country: str = "",
+    reachable: bool = False,
+    connect_err: str = "",
+    epic_csrf_status: int = 0,
+    epic_loc_status: int = 0,
+    epic_country: str = "",
+    epic_city: str = "",
+    geo_country: str = "",
+    ip: str = "",
+    isp: str = "",
+    org: str = "",
+    asn: str = "",
+    is_mobile: bool = False,
+    is_proxy: bool = False,
+    is_hosting: bool = False,
+    pc_proxy: str = "",
+    pc_type: str = "",
+    pc_risk: int = -1,
+    pc_provider: str = "",
+    ms: int = 0,
+) -> dict[str, Any]:
+    exp_cc = str(expected_country or "").strip().upper()
+    if exp_cc in ("ANY", "ALL", "*"):
+        exp_cc = ""
+    epic_cc = str(epic_country or "").strip().upper()
+    geo_cc = str(geo_country or "").strip().upper()
+    eff_cc = epic_cc or geo_cc or "??"
+    scheme = effective_url.split("://", 1)[0].lower() if "://" in effective_url else ""
+
+    res: dict[str, Any] = {
+        "proxy": proxy_raw,
+        "clean_proxy": _mask_proxy(proxy_raw),
+        "effective_url": effective_url,
+        "scheme": scheme,
+        "reachable": reachable,
+        "verdict": "bad",
+        "suitable": False,
+        "ip": ip,
+        "epic_country": epic_cc,
+        "epic_city": epic_city,
+        "geo_country": geo_cc,
+        "country": eff_cc,
+        "expected_country": exp_cc,
+        "isp": isp or pc_provider or org,
+        "org": org,
+        "asn": asn,
+        "ip_type": "Неизвестно",
+        "risk": pc_risk,
+        "ms": ms,
+        "reasons": [],
+        "warnings": [],
+    }
+
+    if not reachable:
+        res["reasons"].append(connect_err or "не удалось подключиться")
+        return res
+
+    if epic_csrf_status in (403, 429) or epic_loc_status in (403, 429):
+        code_hit = epic_loc_status if epic_loc_status in (403, 429) else epic_csrf_status
+        res["reasons"].append(f"блок Epic Games / Cloudflare (HTTP {code_hit})")
+        return res
+
+    if epic_csrf_status not in (200, 204, 301, 302) and epic_loc_status != 200:
+        res["reasons"].append(connect_err or f"Epic недоступен (HTTP {epic_csrf_status or epic_loc_status})")
+        return res
+
+    pc_type_low = str(pc_type or "").strip().lower()
+    pc_is_proxy = str(pc_proxy or "").strip().lower() == "yes"
+    org_blob = " ".join(x for x in (isp, org, asn, pc_provider) if x).lower()
+    dc_kw_hit = any(kw in org_blob for kw in _EPIC_DC_KEYWORDS)
+
+    if pc_type_low in ("vpn", "tor", "compromised server", "open proxy", "socks", "http"):
+        res["ip_type"] = f"🚫 {pc_type or 'VPN/Прокси'}"
+    elif pc_is_proxy or is_proxy:
+        res["ip_type"] = "🚫 VPN / Прокси"
+    elif is_mobile or pc_type_low in ("wireless", "mobile"):
+        res["ip_type"] = "📱 Мобильный"
+    elif is_hosting or pc_type_low == "hosting" or dc_kw_hit:
+        res["ip_type"] = "☁️ Хостинг / DC"
+    elif pc_type_low == "residential":
+        res["ip_type"] = "🏠 Резидентский"
+    elif pc_type_low == "business":
+        res["ip_type"] = "🏢 Бизнес / ISP"
+    elif isp:
+        res["ip_type"] = "🏠 Резидентский / ISP"
+
+    if pc_is_proxy or is_proxy or pc_type_low in ("vpn", "tor", "compromised server", "open proxy"):
+        risk_part = f", риск {pc_risk}" if pc_risk >= 0 else ""
+        res["reasons"].append(f"обнаружен VPN/анонимайзер ({pc_type or 'Proxy'}{risk_part}) — Epic отклонит")
+    elif pc_risk >= 66:
+        res["reasons"].append(f"высокий риск VPN/прокси ({pc_risk}/100) — Epic скорее всего отклонит")
+
+    if res["reasons"]:
+        res["verdict"] = "bad"
+        res["suitable"] = False
+        return res
+
+    if exp_cc and eff_cc != "??" and eff_cc != exp_cc:
+        src_lbl = "Epic" if epic_cc else "GeoIP"
+        res["warnings"].append(f"страна {eff_cc} ({src_lbl}) ≠ {exp_cc}")
+
+    if is_hosting or pc_type_low == "hosting" or dc_kw_hit or (33 <= pc_risk < 66):
+        risk_part = f", риск {pc_risk}" if pc_risk >= 0 else ""
+        res["warnings"].append(f"хостинг/датацентр{risk_part} — Epic может отклонить как VPN")
+
+    if epic_cc and geo_cc and epic_cc != geo_cc:
+        res["warnings"].append(f"расхождение: Epic видит {epic_cc}, GeoIP — {geo_cc}")
+
+    if exp_cc and eff_cc == "??":
+        res["warnings"].append("не удалось точно определить страну IP")
+
+    if res["warnings"]:
+        res["verdict"] = "warn"
+        res["suitable"] = True
+    else:
+        res["verdict"] = "good"
+        res["suitable"] = True
+    return res
+
+async def _check_proxy_for_epic_once(
+    proxy_raw: str,
+    p_url: str,
+    expected_country: str = "",
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    clean_p = _mask_proxy(proxy_raw)
     t0 = time.monotonic()
-    country_code = "??"
-    geo_endpoints = [
-        ("http://ip-api.com/json/", "countryCode"),
-        ("https://ipwho.is/", "country_code"),
-        ("https://api.myip.com", "cc"),
-    ]
     is_socks = _is_socks_proxy(p_url)
     connector = None
     if is_socks:
@@ -1881,70 +3404,234 @@ async def _check_proxy_once(p_url: str, timeout: float = 8.0) -> tuple[bool, str
             pass
     if connector is None:
         connector = aiohttp.TCPConnector(ssl=False)
-    client_timeout = aiohttp.ClientTimeout(total=timeout, connect=max(3.0, timeout / 2))
+    client_timeout = aiohttp.ClientTimeout(total=timeout, connect=max(4.0, timeout / 2))
     proxy_arg = None if is_socks else p_url
+    epic_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    epic_loc_status = 0
+    epic_csrf_status = 0
+    epic_country = ""
+    epic_city = ""
+    geo_country = ""
+    ip = ""
+    isp = ""
+    org = ""
+    asn = ""
+    is_mobile = False
+    is_proxy = False
+    is_hosting = False
+    connect_err = ""
+    reachable = False
+
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=client_timeout) as session:
-            for geo_url, key in geo_endpoints:
+            try:
+                async with session.get("https://www.epicgames.com/id/api/location", proxy=proxy_arg, headers=epic_headers) as resp_loc:
+                    epic_loc_status = resp_loc.status
+                    reachable = True
+                    if resp_loc.status == 200:
+                        try:
+                            loc_data = await resp_loc.json(content_type=None)
+                            if isinstance(loc_data, dict):
+                                epic_country = str(loc_data.get("country") or "").strip().upper()
+                                epic_city = str(loc_data.get("city") or "").strip()
+                        except Exception:
+                            pass
+            except asyncio.TimeoutError:
+                connect_err = "таймаут подключения к Epic Games"
+            except Exception as e_loc:
+                connect_err = _mask_proxy(str(e_loc))[:90]
+
+            if reachable and epic_loc_status not in (403, 429):
                 try:
-                    async with session.get(geo_url, proxy=proxy_arg) as resp:
-                        if resp.status == 200:
-                            data = await resp.json(content_type=None)
-                            if isinstance(data, dict):
-                                val = data.get(key)
-                                if val:
-                                    country_code = str(val).upper()
-                                    break
+                    async with session.get("https://www.epicgames.com/id/api/csrf", proxy=proxy_arg, headers=epic_headers) as resp_csrf:
+                        epic_csrf_status = resp_csrf.status
                 except Exception:
-                    continue
+                    pass
+
+            if not reachable:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                return _evaluate_epic_proxy_signals(
+                    proxy_raw=proxy_raw,
+                    effective_url=p_url,
+                    expected_country=expected_country,
+                    reachable=False,
+                    connect_err=connect_err,
+                    ms=elapsed_ms,
+                )
+
             try:
                 async with session.get(
-                    "https://www.epicgames.com/id/api/csrf",
+                    "http://ip-api.com/json/?fields=status,countryCode,country,city,isp,org,as,mobile,proxy,hosting,query",
                     proxy=proxy_arg,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                        "Accept": "application/json, text/plain, */*",
-                    },
-                ) as resp:
-                    elapsed = time.monotonic() - t0
-                    ms = int(elapsed * 1000)
-                    if resp.status in (200, 204, 301, 302):
-                        _log_event("proxy_check", status="ok", proxy=clean_p, country=country_code, epic="OK", http=resp.status, ms=ms)
-                        return True, country_code
-                    else:
-                        _log_event("proxy_check", level=logging.WARNING, status="fail", proxy=clean_p, err=f"Epic HTTP {resp.status}", ms=ms)
-                        return False, f"Epic HTTP {resp.status}"
-            except asyncio.TimeoutError:
-                elapsed = time.monotonic() - t0
-                _log_event("proxy_check", level=logging.WARNING, status="fail", proxy=clean_p, err="EpicTimeout", ms=int(elapsed * 1000))
-                return False, "таймаут Epic Games"
-            except Exception as e:
-                elapsed = time.monotonic() - t0
-                err_msg = _mask_proxy(str(e))[:80]
-                _log_event("proxy_check", level=logging.WARNING, status="fail", proxy=clean_p, err=err_msg, ms=int(elapsed * 1000))
-                return False, f"Epic: {err_msg}"
-    except Exception as e:
-        elapsed = time.monotonic() - t0
-        err_msg = _mask_proxy(str(e))[:80]
-        _log_event("proxy_check", level=logging.WARNING, status="fail", proxy=clean_p, err=err_msg, ms=int(elapsed * 1000))
-        return False, err_msg
+                ) as resp_geo:
+                    if resp_geo.status == 200:
+                        gdata = await resp_geo.json(content_type=None)
+                        if isinstance(gdata, dict) and gdata.get("status") == "success":
+                            ip = str(gdata.get("query") or "").strip()
+                            geo_country = str(gdata.get("countryCode") or "").strip().upper()
+                            isp = str(gdata.get("isp") or "").strip()
+                            org = str(gdata.get("org") or "").strip()
+                            asn = str(gdata.get("as") or "").strip()
+                            is_mobile = bool(gdata.get("mobile"))
+                            is_proxy = bool(gdata.get("proxy"))
+                            is_hosting = bool(gdata.get("hosting"))
+            except Exception:
+                pass
 
-async def check_proxy(proxy_url: str, timeout: float = 8.0) -> tuple[bool, str]:
+            if not ip or not geo_country:
+                for geo_url, cc_key, ip_key in (
+                    ("https://ipwho.is/", "country_code", "ip"),
+                    ("https://api.myip.com", "cc", "ip"),
+                ):
+                    try:
+                        async with session.get(geo_url, proxy=proxy_arg) as r_fb:
+                            if r_fb.status == 200:
+                                fb_data = await r_fb.json(content_type=None)
+                                if isinstance(fb_data, dict):
+                                    if not geo_country and fb_data.get(cc_key):
+                                        geo_country = str(fb_data.get(cc_key)).strip().upper()
+                                    if not ip and fb_data.get(ip_key):
+                                        ip = str(fb_data.get(ip_key)).strip()
+                                    conn_info = fb_data.get("connection")
+                                    if isinstance(conn_info, dict) and not isp:
+                                        isp = str(conn_info.get("isp") or conn_info.get("org") or "").strip()
+                                    if ip and geo_country:
+                                        break
+                    except Exception:
+                        continue
+    except Exception as e_outer:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return _evaluate_epic_proxy_signals(
+            proxy_raw=proxy_raw,
+            effective_url=p_url,
+            expected_country=expected_country,
+            reachable=False,
+            connect_err=_mask_proxy(str(e_outer))[:90],
+            ms=elapsed_ms,
+        )
+
+    pc_proxy = ""
+    pc_type = ""
+    pc_risk = -1
+    pc_provider = ""
+    if ip:
+        try:
+            pc_timeout = aiohttp.ClientTimeout(total=min(6.0, timeout))
+            async with aiohttp.ClientSession(timeout=pc_timeout) as direct_sess:
+                async with direct_sess.get(f"https://proxycheck.io/v2/{quote(ip)}?vpn=1&asn=1&risk=1") as r_pc:
+                    if r_pc.status == 200:
+                        pc_data = await r_pc.json(content_type=None)
+                        if isinstance(pc_data, dict) and pc_data.get("status") == "ok":
+                            ip_obj = pc_data.get(ip)
+                            if isinstance(ip_obj, dict):
+                                pc_proxy = str(ip_obj.get("proxy") or "").strip()
+                                pc_type = str(ip_obj.get("type") or "").strip()
+                                pc_provider = str(ip_obj.get("provider") or ip_obj.get("organisation") or "").strip()
+                                try:
+                                    pc_risk = int(ip_obj.get("risk"))
+                                except Exception:
+                                    pc_risk = -1
+        except Exception:
+            pass
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    res = _evaluate_epic_proxy_signals(
+        proxy_raw=proxy_raw,
+        effective_url=p_url,
+        expected_country=expected_country,
+        reachable=True,
+        connect_err=connect_err,
+        epic_csrf_status=epic_csrf_status,
+        epic_loc_status=epic_loc_status,
+        epic_country=epic_country,
+        epic_city=epic_city,
+        geo_country=geo_country,
+        ip=ip,
+        isp=isp,
+        org=org,
+        asn=asn,
+        is_mobile=is_mobile,
+        is_proxy=is_proxy,
+        is_hosting=is_hosting,
+        pc_proxy=pc_proxy,
+        pc_type=pc_type,
+        pc_risk=pc_risk,
+        pc_provider=pc_provider,
+        ms=elapsed_ms,
+    )
+    _log_event(
+        "proxy_epic_check",
+        level=logging.INFO if res["verdict"] != "bad" else logging.WARNING,
+        proxy=clean_p,
+        verdict=res["verdict"],
+        epic_cc=res["epic_country"] or "?",
+        geo_cc=res["geo_country"] or "?",
+        expected=res["expected_country"] or "ANY",
+        ip_type=res["ip_type"],
+        risk=res["risk"],
+        ms=elapsed_ms,
+    )
+    return res
+
+async def check_proxy_for_epic(proxy_url: str, expected_country: str = "", timeout: float = 12.0) -> dict[str, Any]:
     clean_p = _mask_proxy(proxy_url)
     p_url = normalize_proxy_url(proxy_url)
     if not p_url:
-        _log_event("proxy_check", level=logging.WARNING, status="fail", proxy=clean_p, err="invalid_url")
-        return False, "пустой/неверный URL"
-    ok, diag = await _check_proxy_once(p_url, timeout=timeout)
-    if ok:
-        return True, diag
+        _log_event("proxy_epic_check", level=logging.WARNING, proxy=clean_p, verdict="bad", err="invalid_url")
+        return _evaluate_epic_proxy_signals(
+            proxy_raw=proxy_url,
+            effective_url="",
+            expected_country=expected_country,
+            reachable=False,
+            connect_err="пустой или неверный формат прокси",
+        )
+    res = await _check_proxy_for_epic_once(proxy_url, p_url, expected_country=expected_country, timeout=timeout)
+    if res["reachable"]:
+        return res
     alt = _toggle_proxy_scheme(p_url)
     if alt:
-        ok_alt, diag_alt = await _check_proxy_once(alt, timeout=timeout)
-        if ok_alt:
-            alt_scheme = alt.split("://", 1)[0]
-            return True, f"{diag_alt} ({alt_scheme})"
-    return False, diag
+        res_alt = await _check_proxy_for_epic_once(proxy_url, alt, expected_country=expected_country, timeout=timeout)
+        if res_alt["reachable"]:
+            return res_alt
+    return res
+
+def _format_epic_proxy_check_line(res: dict[str, Any]) -> str:
+    v = res.get("verdict", "bad")
+    ico = "🟢" if v == "good" else ("🟡" if v == "warn" else "🔴")
+    clean_p = html.escape(str(res.get("clean_proxy") or "?"))
+    if not res.get("reachable"):
+        err = html.escape("; ".join(res.get("reasons") or ["недоступен"]))
+        return f"{ico} <code>{clean_p}</code> → {err}"
+    cc = str(res.get("country") or "??")
+    cc_lbl = _country_display(cc) if cc != "??" else "??"
+    ip_type = html.escape(str(res.get("ip_type") or ""))
+    ms = int(res.get("ms") or 0)
+    parts = [f"<b>{cc_lbl}</b>"]
+    if ip_type:
+        parts.append(ip_type)
+    if ms > 0:
+        parts.append(f"{ms}мс")
+    tail = ""
+    if res.get("reasons"):
+        tail = f" — <i>{html.escape('; '.join(res['reasons']))}</i>"
+    elif res.get("warnings"):
+        tail = f" — <i>{html.escape('; '.join(res['warnings']))}</i>"
+    return f"{ico} <code>{clean_p}</code> → {' · '.join(parts)}{tail}"
+
+async def check_proxy(proxy_url: str, timeout: float = 8.0) -> tuple[bool, str]:
+    res = await check_proxy_for_epic(proxy_url, expected_country="", timeout=max(8.0, timeout))
+    if res["verdict"] in ("good", "warn"):
+        cc = res.get("country") or "??"
+        scheme = res.get("scheme")
+        extra = f" ({scheme})" if scheme else ""
+        return True, f"{cc}{extra}"
+    err = "; ".join(res.get("reasons") or ["не подходит для Epic"])
+    return False, err
 
 class ProxyPool:
     def __init__(self, proxies: list[str]):
@@ -3107,49 +4794,54 @@ class EpicRegionAutomation:
                         playwright_proxy["password"] = comp["password"]
 
         _ensure_playwright_ready(force=False)
+        before_pids = _snapshot_child_chromium_pids()
 
-        with sync_playwright() as p:
-            browser = None
-            try:
-                launch_args = [
-                    '--disable-blink-features=AutomationControlled',
-                    '--no-sandbox',
-                    '--disable-setuid-sandbox',
-                    '--disable-dev-shm-usage',
-                    '--disable-gpu',
-                    '--disable-infobars',
-                    '--window-size=1280,800',
-                ]
+        browser = None
+        context = None
+        page = None
+        try:
+            with sync_playwright() as p:
+                with _playwright_state_lock:
+                    need_no_sandbox = bool(_playwright_state.get("sandbox_disabled"))
+                launch_args = _build_chromium_launch_args(force_no_sandbox=need_no_sandbox)
+                launch_timeout_ms = int(min(45000, max(15000, self.timeout * 1000)))
 
-                def _launch_browser():
-                    base_kwargs = {
+                def _launch_browser(force_no_sandbox: bool = False):
+                    eff_args = _build_chromium_launch_args(force_no_sandbox=(need_no_sandbox or force_no_sandbox))
+                    base_kwargs: dict[str, Any] = {
                         "headless": True,
                         "ignore_default_args": ["--enable-automation"],
-                        "args": launch_args,
+                        "args": eff_args,
                         "proxy": playwright_proxy,
+                        "timeout": launch_timeout_ms,
                     }
                     if sys.platform.startswith("linux") and _collect_portable_linux_lib_dirs():
                         base_kwargs["env"] = _get_chromium_launch_env()
-                    attempts: list[tuple[str, dict[str, Any]]] = [
-                        ("channel=chrome", {**base_kwargs, "channel": "chrome"}),
-                        ("channel=chromium", {**base_kwargs, "channel": "chromium"}),
-                        ("bundled_headless_shell", dict(base_kwargs)),
-                    ]
-                    sys_exe = _find_system_chromium_executable()
-                    if sys_exe:
-                        attempts.append((f"system:{sys_exe}", {**base_kwargs, "executable_path": sys_exe}))
-                    for pw_exe in _find_playwright_chromium_executables():
-                        attempts.append((f"cache:{pw_exe}", {**base_kwargs, "executable_path": pw_exe}))
+                    cand_list = _build_launch_candidates(_get_verified_launch_strategy())
+                    if not cand_list:
+                        cand_list = [{"label": "bundled_headless_shell", "kind": "bundled_headless_shell", "channel": "", "executable_path": ""}]
 
                     last_err: Exception | None = None
-                    for label, kw in attempts:
+                    for cand in cand_list:
+                        kw = dict(base_kwargs)
+                        if cand.get("channel"):
+                            kw["channel"] = cand["channel"]
+                        if cand.get("executable_path"):
+                            kw["executable_path"] = cand["executable_path"]
+                        label = str(cand.get("label") or cand.get("kind") or "chromium")
                         try:
                             b = p.chromium.launch(**kw)
+                            _set_playwright_state(
+                                verified_strategy=cand,
+                                launcher=label,
+                                chromium_version=str(getattr(b, "version", "") or ""),
+                                sandbox_disabled=("--no-sandbox" in eff_args),
+                            )
                             logger.info(f"[{self.login}] Браузер запущен ({label})")
                             return b
                         except Exception as e_try:
                             last_err = e_try
-                            first_line = str(e_try).splitlines()[0][:140] if str(e_try) else str(type(e_try).__name__)
+                            first_line = _clean_playwright_error(e_try)[:160]
                             logger.info(f"[{self.login}] Вариант запуска {label} недоступен: {first_line}")
                     if last_err is not None:
                         raise last_err
@@ -3158,8 +4850,15 @@ class EpicRegionAutomation:
                 try:
                     browser = _launch_browser()
                 except Exception as e_launch:
-                    err_low = str(e_launch).lower().replace("\u2019", "'")
+                    err_clean = _clean_playwright_error(e_launch)
+                    err_low = err_clean.lower().replace("\u2019", "'")
                     if (
+                        sys.platform.startswith("linux")
+                        and "--no-sandbox" not in launch_args
+                        and any(tok in err_low for tok in ("sandbox", "suid", "user namespaces", "setuid", "zygote"))
+                    ):
+                        browser = _launch_browser(force_no_sandbox=True)
+                    elif (
                         ("executable" in err_low and "exist" in err_low)
                         or any(k in err_low for k in (
                             "chrome-headless-shell",
@@ -3173,21 +4872,31 @@ class EpicRegionAutomation:
                             "libatk",
                         ))
                     ):
-                        logger.warning(f"[{self.login}] Проблема с Chromium/зависимостями ({str(e_launch).splitlines()[0][:140]}), запускаем автоустановку...")
-                        if not _ensure_playwright_ready(force=True):
-                            _, pw_err = _is_playwright_ready()
-                            threading.Thread(
-                                target=_enforce_playwright_block,
-                                args=(cardinal_instance, pw_err or _clean_playwright_error(e_launch)),
-                                daemon=True,
-                            ).start()
+                        with _playwright_state_lock:
+                            _playwright_state["runtime_launch_failures"] = int(_playwright_state.get("runtime_launch_failures") or 0) + 1
+                            fail_cnt = _playwright_state["runtime_launch_failures"]
+                        logger.warning(
+                            f"[{self.login}] Проблема с Chromium/зависимостями ({err_clean[:140]}), "
+                            f"сбой #{fail_cnt}/{_MAX_RUNTIME_LAUNCH_FAILURES_BEFORE_BLOCK}..."
+                        )
+                        if _ensure_playwright_ready(force=False):
+                            browser = _launch_browser()
+                        else:
+                            if fail_cnt >= _MAX_RUNTIME_LAUNCH_FAILURES_BEFORE_BLOCK:
+                                _, pw_err = _is_playwright_ready()
+                                threading.Thread(
+                                    target=_enforce_playwright_block,
+                                    args=(cardinal_instance, pw_err or err_clean),
+                                    daemon=True,
+                                ).start()
                             raise
-                        browser = _launch_browser()
                     else:
                         raise
 
+                cr_ver = str(getattr(browser, "version", "") or "").strip()
+                ua_ver = cr_ver if re.fullmatch(r"\d+(?:\.\d+){1,3}", cr_ver) else "131.0.0.0"
                 context = browser.new_context(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    user_agent=f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ua_ver} Safari/537.36",
                     viewport={"width": 1280, "height": 800},
                     locale="en-US",
                 )
@@ -3198,12 +4907,16 @@ class EpicRegionAutomation:
                 self._notify("Вход в мастер смены региона Epic Games по токену активации...")
                 nav_timeout_ms = int(max(60.0, self.timeout) * 1000)
                 try:
-                    page.goto(exchange_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+                    page.goto(exchange_url, wait_until="commit", timeout=nav_timeout_ms)
                 except Exception as e:
                     cur_u_after = (page.url or "").lower()
-                    if "wizards/w3" not in cur_u_after and "account/personal" not in cur_u_after:
-                        logger.warning(f"[{self.login}] Ошибка перехода на /id/exchange: {e}")
-                        return AccountRegionResult(self.login, RegionResult.FAIL_SESSION, error=f"Не удалось загрузить страницу Epic Games через прокси: {e}")
+                    safe_e = re.sub(r"exchangeCode=[A-Za-z0-9_-]+", "exchangeCode=***", _clean_playwright_error(e))
+                    if "wizards/w3" not in cur_u_after and "account/personal" not in cur_u_after and "epicgames.com" not in cur_u_after:
+                        br_info = ""
+                        if socks_bridge is not None:
+                            br_info = f" (bridge ok={socks_bridge.tunnels_ok}, err={socks_bridge.tunnels_err}, last={socks_bridge.last_error or '-'})"
+                        logger.warning(f"[{self.login}] Ошибка перехода на /id/exchange (url={cur_u_after or 'about:blank'}){br_info}: {safe_e}")
+                        return AccountRegionResult(self.login, RegionResult.FAIL_SESSION, error=f"Не удалось загрузить страницу Epic Games через прокси: {safe_e}")
 
                 deadline = time.monotonic() + max(60.0, self.timeout)
                 logged_in = False
@@ -3225,7 +4938,7 @@ class EpicRegionAutomation:
                                 self.tokens,
                                 redirect_url=wizard_url,
                             )
-                            page.goto(retry_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+                            page.goto(retry_url, wait_until="commit", timeout=nav_timeout_ms)
                         except Exception:
                             break
                     time.sleep(1.0)
@@ -3282,6 +4995,7 @@ class EpicRegionAutomation:
                         logger.warning(f"[{self.login}] Ошибка повторного exchange для визарда: {wiz_auth_err}")
 
                 if self._is_cloudflare_page(page):
+                    self._save_debug_snapshot(page, "cf_wizard")
                     return AccountRegionResult(self.login, RegionResult.FAIL_SESSION, error="Прокси заблокирован защитой Cloudflare на странице смены региона")
 
                 self._save_debug_snapshot(page, "wizard_entry")
@@ -3528,21 +5242,32 @@ class EpicRegionAutomation:
                     error=f"Epic Games не подтвердил смену региона (текущая страна в API: {self.tokens.current_country or '?'})",
                 )
 
-            except Exception as exc:
-                err_str = str(exc)
-                logger.error(f"[{self.login}] Исключение автоматизации Epic Games: {exc}", exc_info=True)
-                return AccountRegionResult(self.login, RegionResult.ERROR, error=err_str[:200])
-            finally:
-                if browser:
+        except Exception as exc:
+            err_str = _clean_playwright_error(exc)
+            logger.error(f"[{self.login}] Исключение автоматизации Epic Games: {exc}", exc_info=True)
+            return AccountRegionResult(self.login, RegionResult.ERROR, error=err_str[:200])
+        finally:
+            for obj in (page, context, browser):
+                if obj is not None:
                     try:
-                        browser.close()
+                        obj.close()
                     except Exception:
                         pass
-                if socks_bridge is not None:
-                    try:
-                        socks_bridge.stop()
-                    except Exception:
-                        pass
+            if socks_bridge is not None:
+                try:
+                    socks_bridge.stop()
+                except Exception:
+                    pass
+            try:
+                reaped = _reap_child_chromium_pids(before_pids)
+                if reaped:
+                    logger.warning(f"[{self.login}] Принудительно завершено зависших процессов Chromium: {reaped}")
+            except Exception:
+                pass
+            try:
+                gc.collect()
+            except Exception:
+                pass
 
 def _clean_funpay_text(text: str) -> str:
     s = re.sub(r'<[^>]+>', '', text or '')
@@ -3823,7 +5548,7 @@ def _acquire_worker_slot() -> None:
     global _active_workers_count
     with _worker_cond:
         while True:
-            limit = max(1, int(_load_config().get("max_workers", 3) or 3))
+            limit = _effective_max_workers(_load_config())
             if _active_workers_count < limit:
                 _active_workers_count += 1
                 return
@@ -4013,6 +5738,8 @@ def _run_order_process(cardinal, sess: dict[str, Any]):
                         "err_proxy_",
                         "err_tunnel_",
                         "err_connection_",
+                        "timeout",
+                        "timed out",
                         "socks",
                         "мост",
                     ))
@@ -5594,52 +7321,159 @@ def _lot_wizard_ask_proxy(chat_id, lot_id: str, title: str, cc: str, message_id=
     )
     _tg_edit(cid, message_id, text, _make_kb([[("❌ Отмена", "erc_lots_menu")]]))
 
+_last_bad_lot_proxies: dict[str, list[str]] = {}
+_pending_rejected_lot_proxies: dict[tuple[int, str], list[str]] = {}
+
+def _run_epic_proxy_batch(proxies: list[str], expected_country: str = "", timeout: float = 12.0) -> list[dict[str, Any]]:
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    async def _go():
+        sem = asyncio.Semaphore(5)
+        async def _one(p: str):
+            async with sem:
+                return await check_proxy_for_epic(p, expected_country=expected_country, timeout=timeout)
+        return await asyncio.gather(*[_one(p) for p in proxies])
+    try:
+        return list(loop.run_until_complete(_go()))
+    finally:
+        loop.close()
+
 def _test_lot_proxies_worker(chat_id, lot_id: str, message_id=None):
     cfg = _load_config()
     lots = _get_lots_dict(cfg)
     lot = lots.get(str(lot_id)) or {}
     proxies = lot.get("proxies", [])
+    lot_cc = str(lot.get("country") or "TR").strip().upper()
     if not proxies:
         _tg_edit(chat_id, message_id, f"⚠️ У лота #{lot_id} нет привязанных прокси.", _make_kb([[("◀️ Назад", f"erc_lot_px_menu:{lot_id}")]]))
         return
-    _tg_edit(chat_id, message_id, f"⏳ <b>Тестирование {len(proxies)} прокси лота #{lot_id}...</b>\nПожалуйста, подождите.", _make_kb([[("◀️ Назад", f"erc_lot_px_menu:{lot_id}")]]))
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    async def _test():
-        details = []
-        alive = 0
-        dead = 0
-        sem = asyncio.Semaphore(5)
-        async def _check(p):
-            nonlocal alive, dead
-            clean_p = _mask_proxy(p)
-            async with sem:
-                ok, diag = await check_proxy(p, timeout=8.0)
-                if ok:
-                    alive += 1
-                    details.append(f"🟢 <code>{clean_p}</code> → {diag} (Epic OK)")
-                else:
-                    dead += 1
-                    details.append(f"🔴 <code>{clean_p}</code> → {diag}")
-        await asyncio.gather(*[_check(p) for p in proxies])
-        return alive, dead, details
+    _tg_edit(
+        chat_id,
+        message_id,
+        f"⏳ <b>Проверка {len(proxies)} прокси лота #{lot_id} для Epic Games ({_country_display(lot_cc)})...</b>\n"
+        "Проверяю доступность Epic, страну IP и риск VPN/хостинга...",
+        _make_kb([[("◀️ Назад", f"erc_lot_px_menu:{lot_id}")]]),
+    )
+    bad_proxies: list[str] = []
     try:
-        alive, dead, details = loop.run_until_complete(_test())
-        det_str = "\n".join(details[:10])
-        if len(details) > 10:
-            det_str += f"\n<i>... и ещё {len(details) - 10} прокси</i>"
+        results = _run_epic_proxy_batch(proxies, expected_country=lot_cc, timeout=12.0)
+        good_n = sum(1 for r in results if r["verdict"] == "good")
+        warn_n = sum(1 for r in results if r["verdict"] == "warn")
+        bad_n = sum(1 for r in results if r["verdict"] == "bad")
+        bad_proxies = [r["proxy"] for r in results if r["verdict"] == "bad"]
+        _last_bad_lot_proxies[str(lot_id)] = bad_proxies
+        lines = [_format_epic_proxy_check_line(r) for r in results]
+        det_str = "\n".join(lines[:12])
+        if len(lines) > 12:
+            det_str += f"\n<i>... и ещё {len(lines) - 12} прокси</i>"
         res_text = (
-            f"🧪 <b>Результаты тестирования прокси лота #{lot_id}:</b>\n\n"
-            f"• Проверено: <b>{len(proxies)}</b>\n"
-            f"• Доступны (Epic OK): <b>🟢 {alive}</b>\n"
-            f"• Ошибки: <b>🔴 {dead}</b>\n\n"
+            f"🧪 <b>Проверка прокси лота #{lot_id} для Epic ({_country_display(lot_cc)}):</b>\n\n"
+            f"• Проверено: <b>{len(results)}</b>\n"
+            f"• Подходят для Epic: <b>🟢 {good_n}</b>\n"
+            f"• С предупреждением (другая страна / DC): <b>🟡 {warn_n}</b>\n"
+            f"• Не подходят: <b>🔴 {bad_n}</b>\n\n"
             f"<b>Статус по прокси:</b>\n{det_str}"
         )
     except Exception as e:
-        res_text = f"❌ Ошибка проверки: {e}"
-    finally:
-        loop.close()
-    _tg_edit(chat_id, message_id, res_text, _make_kb([[("🔄 Проверить снова", f"erc_lot_test_px:{lot_id}"), ("◀️ Назад к лоту", f"erc_lot_px_menu:{lot_id}")]]))
+        res_text = f"❌ Ошибка проверки: {html.escape(str(e)[:200])}"
+    kb_rows: list[list[tuple[str, str]]] = []
+    if bad_proxies:
+        kb_rows.append([(f"🧹 Удалить неподходящие ({len(bad_proxies)} шт.)", f"erc_lot_prune_bad_px:{lot_id}")])
+    kb_rows.append([("🔄 Проверить снова", f"erc_lot_test_px:{lot_id}"), ("◀️ Назад к лоту", f"erc_lot_px_menu:{lot_id}")])
+    _tg_edit(chat_id, message_id, res_text, _make_kb(kb_rows))
+
+def _add_lot_proxies_checked_worker(chat_id: int, lot_id: str, new_proxies: list[str], wizard_meta: dict[str, Any] | None = None):
+    cfg = _load_config()
+    lots = _get_lots_dict(cfg)
+    if wizard_meta is not None:
+        lot_cc = str(wizard_meta.get("country") or "TR").strip().upper()
+        title = str(wizard_meta.get("title") or f"Лот #{lot_id}")
+    else:
+        if lot_id not in lots:
+            _tg_send(chat_id, f"⚠️ Лот #{lot_id} не найден.")
+            return
+        lot_cc = str(lots[lot_id].get("country") or "TR").strip().upper()
+        title = str(lots[lot_id].get("title") or f"Лот #{lot_id}")
+
+    _tg_send(
+        chat_id,
+        f"⏳ <b>Предварительная проверка {len(new_proxies)} прокси для Epic Games ({_country_display(lot_cc)})...</b>\n"
+        "Проверяю страну в Epic, Cloudflare и риск VPN/хостинга...",
+    )
+    results = _run_epic_proxy_batch(new_proxies, expected_country=lot_cc, timeout=12.0)
+    accepted = [r["proxy"] for r in results if r["verdict"] in ("good", "warn")]
+    rejected = [r["proxy"] for r in results if r["verdict"] == "bad"]
+    good_n = sum(1 for r in results if r["verdict"] == "good")
+    warn_n = sum(1 for r in results if r["verdict"] == "warn")
+    bad_n = len(rejected)
+
+    if rejected:
+        _pending_rejected_lot_proxies[(int(chat_id), str(lot_id))] = rejected
+    else:
+        _pending_rejected_lot_proxies.pop((int(chat_id), str(lot_id)), None)
+
+    lines = [_format_epic_proxy_check_line(r) for r in results]
+    det_str = "\n".join(lines[:10])
+    if len(lines) > 10:
+        det_str += f"\n<i>... и ещё {len(lines) - 10} прокси</i>"
+
+    cfg = _load_config()
+    lots = _get_lots_dict(cfg)
+    if wizard_meta is not None:
+        pw_ok, _ = _is_playwright_ready()
+        lot_enabled = bool(pw_ok) and bool(accepted)
+        lots[lot_id] = {
+            "id": lot_id,
+            "title": title,
+            "enabled": lot_enabled,
+            "country": lot_cc,
+            "proxies": list(dict.fromkeys(accepted)),
+        }
+        cfg["lots"] = lots
+        _save_config(cfg)
+        if not pw_ok:
+            state_str = "🔴 Выключен (Chromium не установлен)"
+        elif not accepted:
+            state_str = "🔴 Выключен (нет подходящих прокси)"
+        else:
+            state_str = "🟢 Включён"
+        msg = (
+            f"✅ <b>Лот #{html.escape(lot_id)} создан!</b>\n\n"
+            f"• Название: <i>{html.escape(title)}</i>\n"
+            f"• Целевая страна: <b>{_country_display(lot_cc)}</b> (<code>{html.escape(lot_cc)}</code>)\n"
+            f"• Добавлено прокси: <b>{len(accepted)} шт.</b> (🟢 {good_n}, 🟡 {warn_n})\n"
+            f"• Отклонено как неподходящие: <b>🔴 {bad_n} шт.</b>\n"
+            f"• Состояние: <b>{state_str}</b>\n\n"
+            f"<b>Результаты проверки:</b>\n{det_str}"
+        )
+        kb_rows = []
+        if rejected:
+            kb_rows.append([(f"➕ Всё равно добавить отклонённые ({bad_n} шт.)", f"erc_lot_force_add_px:{lot_id}")])
+        kb_rows.append([("⚙️ Настройки лота", f"erc_lot_card:{lot_id}"), ("⭐ К списку лотов", "erc_lots_menu")])
+        _tg_send(chat_id, msg, _make_kb(kb_rows))
+        return
+
+    if lot_id not in lots:
+        _tg_send(chat_id, f"⚠️ Лот #{lot_id} не найден.")
+        return
+    cur = list(lots[lot_id].get("proxies") or [])
+    comb = list(dict.fromkeys(cur + accepted))
+    added_cnt = len(comb) - len(cur)
+    lots[lot_id]["proxies"] = comb
+    cfg["lots"] = lots
+    _save_config(cfg)
+    msg = (
+        f"🧪 <b>Проверка и добавление прокси к лоту #{html.escape(lot_id)} ({_country_display(lot_cc)}):</b>\n\n"
+        f"• Добавлено новых: <b>{added_cnt} шт.</b> (🟢 {good_n}, 🟡 {warn_n})\n"
+        f"• Отклонено как неподходящие: <b>🔴 {bad_n} шт.</b>\n"
+        f"• Всего прокси у лота: <b>{len(comb)} шт.</b>\n\n"
+        f"<b>Результаты проверки:</b>\n{det_str}"
+    )
+    kb_rows = []
+    if rejected:
+        kb_rows.append([(f"➕ Всё равно добавить отклонённые ({bad_n} шт.)", f"erc_lot_force_add_px:{lot_id}")])
+    kb_rows.append([("🌐 Прокси лота", f"erc_lot_px_menu:{lot_id}"), ("⚙️ К лоту", f"erc_lot_card:{lot_id}")])
+    _tg_send(chat_id, msg, _make_kb(kb_rows))
 
 def _cb_router(call):
     try:
@@ -5933,6 +7767,37 @@ def _cb_router_inner(call):
     elif data.startswith("erc_lot_test_px:"):
         lid = data.split(":", 1)[1]
         threading.Thread(target=_test_lot_proxies_worker, args=(chat_id, lid, mid), daemon=True).start()
+    elif data.startswith("erc_lot_prune_bad_px:"):
+        lid = data.split(":", 1)[1]
+        bad_set = set(_last_bad_lot_proxies.pop(str(lid), []) or [])
+        lots = _get_lots_dict(cfg)
+        if lid in lots and bad_set:
+            cur = list(lots[lid].get("proxies") or [])
+            kept = [p for p in cur if p not in bad_set]
+            removed_n = len(cur) - len(kept)
+            lots[lid]["proxies"] = kept
+            if not kept and cfg.get("auto_deactivate_lots", True):
+                lots[lid]["enabled"] = False
+                _deactivate_funpay_lot(cardinal_instance, lid)
+            cfg["lots"] = lots
+            _save_config(cfg)
+            _tg_send(chat_id, f"🧹 Удалено неподходящих прокси из лота #{lid}: <b>{removed_n} шт.</b> Осталось: <b>{len(kept)} шт.</b>")
+        _open_lot_proxies_menu(chat_id, lid, mid)
+    elif data.startswith("erc_lot_force_add_px:"):
+        lid = data.split(":", 1)[1]
+        rej = _pending_rejected_lot_proxies.pop((int(chat_id), str(lid)), []) or []
+        lots = _get_lots_dict(cfg)
+        if lid in lots and rej:
+            cur = list(lots[lid].get("proxies") or [])
+            comb = list(dict.fromkeys(cur + rej))
+            added_n = len(comb) - len(cur)
+            lots[lid]["proxies"] = comb
+            cfg["lots"] = lots
+            _save_config(cfg)
+            _tg_send(chat_id, f"⚠️ Принудительно добавлено <b>{added_n}</b> отклонённых прокси в лот #{lid}. Всего: <b>{len(comb)} шт.</b>")
+        else:
+            _tg_send(chat_id, "ℹ️ Список отклонённых прокси уже устарел или пуст.")
+        _open_lot_proxies_menu(chat_id, lid, mid)
     elif data.startswith("erc_lot_clear_px:"):
         lid = data.split(":", 1)[1]
         lots = _get_lots_dict(cfg)
@@ -6166,29 +8031,11 @@ def _handle_waiting_message_inner(message):
             _tg_send(cid, "⚠️ Не удалось распознать прокси. Отправьте список в формате <code>ip:port</code> или <code>ip:port:user:pass</code>:")
             _waiting[cid] = state
             return
-        title = str(state.get("title") or f"Лот #{lid}")
-        cc = state.get("country", "TR")
-        pw_ok, _ = _is_playwright_ready()
-        lot_enabled = bool(pw_ok)
-        lots = _get_lots_dict(cfg)
-        lots[lid] = {
-            "id": lid,
-            "title": title,
-            "enabled": lot_enabled,
-            "country": cc,
-            "proxies": new_p,
+        wiz_meta = {
+            "title": str(state.get("title") or f"Лот #{lid}"),
+            "country": state.get("country", "TR"),
         }
-        cfg["lots"] = lots
-        _save_config(cfg)
-        state_str = "🟢 Включён" if lot_enabled else "🔴 Выключен (Chromium не установлен — включение заблокировано)"
-        msg = (
-            f"✅ <b>Лот #{html.escape(lid)} успешно настроен и добавлен!</b>\n\n"
-            f"• Название: <i>{html.escape(title)}</i>\n"
-            f"• Целевая страна: <b>{_country_display(cc)}</b> (<code>{html.escape(str(cc))}</code>)\n"
-            f"• Привязано прокси: <b>{len(new_p)} шт.</b>\n"
-            f"• Состояние: <b>{state_str}</b>"
-        )
-        _tg_send(cid, msg, _make_kb([[("⚙️ Настройки лота", f"erc_lot_card:{lid}"), ("⭐ К списку лотов", "erc_lots_menu")]]))
+        threading.Thread(target=_add_lot_proxies_checked_worker, args=(cid, lid, new_p, wiz_meta), daemon=True).start()
         return
 
     if action == "input_lot_cc":
@@ -6204,20 +8051,16 @@ def _handle_waiting_message_inner(message):
         return
 
     if action == "add_lot_proxies":
-        lid = state.get("lot_id")
+        lid = str(state.get("lot_id") or "").strip()
         new_p = parse_proxies(raw_text)
-        lots = _get_lots_dict(cfg)
-        if lid in lots:
-            cur = list(lots[lid].get("proxies") or [])
-            comb = list(dict.fromkeys(cur + new_p))
-            lots[lid]["proxies"] = comb
-            cfg["lots"] = lots
-            _save_config(cfg)
-            _tg_send(cid, f"✅ Добавлено <b>{len(comb) - len(cur)}</b> прокси к лоту #{lid}. Всего: <b>{len(comb)}</b>.")
-            _open_lot_proxies_menu(cid, lid)
+        if not new_p:
+            _tg_send(cid, "⚠️ Не удалось распознать прокси. Отправьте список в формате <code>ip:port</code> или <code>ip:port:user:pass</code>:")
+            _waiting[cid] = state
+            return
+        threading.Thread(target=_add_lot_proxies_checked_worker, args=(cid, lid, new_p, None), daemon=True).start()
         return
 
-def _enforce_playwright_block(cardinal, reason: str) -> None:
+def _enforce_playwright_block(cardinal, reason: str, deactivate_funpay_lots: bool = True) -> None:
     cfg = _load_config()
     lots = _get_lots_dict(cfg)
     changed = False
@@ -6237,12 +8080,15 @@ def _enforce_playwright_block(cardinal, reason: str) -> None:
         cfg["lots"] = lots
         _save_config(cfg)
 
+    with _playwright_state_lock:
+        err_code = str(_playwright_state.get("error_code") or "LAUNCH_FAILED")
+
     logger.error(
-        f"{LP} Запуск плагина заблокирован: браузер Chromium (Playwright) не установлен или не запускается ({reason}). "
-        f"Плагин выключен, активных лотов отключено: {len(disabled_lot_ids)}."
+        f"{LP} Запуск плагина заблокирован [{err_code}]: браузер Chromium (Playwright) не готов ({reason}). "
+        f"Плагин выключен, активных лотов отключено в плагине: {len(disabled_lot_ids)}."
     )
 
-    if disabled_lot_ids:
+    if disabled_lot_ids and deactivate_funpay_lots and cfg.get("auto_deactivate_lots", True):
         deadline = time.time() + 30.0
         while time.time() < deadline:
             acc = getattr(cardinal, "account", None) if cardinal else None
@@ -6270,6 +8116,7 @@ def _enforce_playwright_block(cardinal, reason: str) -> None:
     _notify_tg(
         f"⛔ <b>{NAME} не запущен!</b>\n\n"
         f"Не удалось автоматически установить или запустить браузер <b>Chromium (Playwright)</b>.\n"
+        f"• Код: <code>{html.escape(err_code)}</code>\n"
         f"• Причина: <code>{safe_reason}</code>"
         f"{lots_note}\n\n"
         f"Плагин автоматически выключен, а включение плагина и лотов заблокировано до установки Chromium.\n"
@@ -6293,8 +8140,17 @@ def init_cardinal(cardinal, *args):
     def _startup_playwright_guard():
         ok = _ensure_playwright_ready(force=False)
         if not ok:
+            with _playwright_state_lock:
+                err_code = str(_playwright_state.get("error_code") or "")
+            if err_code in ("NETWORK_ERROR", "LAUNCH_FAILED"):
+                time.sleep(8.0)
+                ok = _ensure_playwright_ready(force=False)
+        if not ok:
             _, reason = _is_playwright_ready()
-            _enforce_playwright_block(cardinal, reason)
+            with _playwright_state_lock:
+                err_code = str(_playwright_state.get("error_code") or "")
+            hard_block = err_code in ("MISSING_PACKAGE", "MISSING_BROWSER", "MISSING_LIBS", "ABI_INCOMPATIBLE", "OUT_OF_MEMORY", "PERMISSION_DENIED")
+            _enforce_playwright_block(cardinal, reason, deactivate_funpay_lots=hard_block)
 
     try:
         threading.Thread(target=_startup_playwright_guard, daemon=True, name="ERC_PlaywrightSetup").start()
