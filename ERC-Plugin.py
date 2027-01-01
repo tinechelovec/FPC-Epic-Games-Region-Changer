@@ -1460,7 +1460,7 @@ def _install_portable_linux_chromium_libs(exe_paths: list[str] | None = None) ->
     print(f"{LP} Загрузка переносимых библиотек Chromium без root ({distro_id}/{codename}/{arch})...")
 
     session = requests.Session()
-    session.headers.update({"User-Agent": "ERC-Plugin/1.0.2"})
+    session.headers.update({"User-Agent": "ERC-Plugin/1.0.3"})
     try:
         base_url, index, provides_map, idx_err = _fetch_deb_packages_index(session, distro_id, codename, arch)
         if not index:
@@ -2661,7 +2661,7 @@ except Exception:
     tg_types = None
 
 NAME = "Epic Region Changer"
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 DESCRIPTION = "Смена региона Epic Games"
 CREDITS = "@tinechelovec"
 UUID = "e2c1a904-8b1e-42c2-9e3f-6308daaf55e1"
@@ -3874,6 +3874,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "notify_tg_orders": True,
     "notify_tg_success": True,
     "notify_tg_errors": True,
+    "auto_update_enabled": False,
+    "notify_new_version": False,
     "max_workers": 3,
     "request_timeout": 45.0,
     "connect_timeout": 15.0,
@@ -4532,13 +4534,24 @@ class EpicRegionAutomation:
             try:
                 btns = scope.evaluate("""() => {
                     const out = [];
-                    const els = document.querySelectorAll('button, a[role="button"], input[type="submit"]');
+                    const els = document.querySelectorAll('button, a[role="button"], input[type="submit"], [role="checkbox"]');
                     for (const el of els) {
                         if (el.closest('nav, aside, header, footer, [role="navigation"]')) continue;
                         const rect = el.getBoundingClientRect();
                         if (rect.width <= 0 || rect.height <= 0) continue;
+                        const role = (el.getAttribute('role') || '').toLowerCase();
+                        if (role === 'checkbox') {
+                            const aria = (el.getAttribute('aria-checked') || '').toLowerCase();
+                            const dstate = (el.getAttribute('data-state') || '').toLowerCase();
+                            const state = (aria === 'true' || dstate === 'checked') ? 'checked' : 'unchecked';
+                            out.push(`checkbox(${state})`);
+                            continue;
+                        }
                         const t = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ');
-                        if (t && t.length <= 80) out.push(t);
+                        if (t && t.length <= 80) {
+                            const dis = (el.disabled || el.getAttribute('aria-disabled') === 'true') ? ' [disabled]' : '';
+                            out.push(t + dis);
+                        }
                     }
                     return out.slice(0, 15);
                 }""")
@@ -4725,6 +4738,111 @@ class EpicRegionAutomation:
         return False
 
     @staticmethod
+    def _check_wizard_checkboxes(page) -> int:
+        checked_now = 0
+        for scope in EpicRegionAutomation._all_scopes(page):
+            try:
+                role_boxes = scope.query_selector_all("[role='checkbox']")
+                for box in role_boxes:
+                    try:
+                        state_info = scope.evaluate(
+                            """(el) => {
+                                if (el.closest('nav, aside, header, footer, [role="navigation"], [class*="chat" i], [id*="chat" i]')) {
+                                    return null;
+                                }
+                                const rect = el.getBoundingClientRect();
+                                const visible = rect.width > 0 && rect.height > 0;
+                                const aria = (el.getAttribute('aria-checked') || '').toLowerCase();
+                                const dstate = (el.getAttribute('data-state') || '').toLowerCase();
+                                const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+                                return {visible, checked: aria === 'true' || dstate === 'checked', disabled};
+                            }""",
+                            box,
+                        )
+                        if not state_info or not state_info.get("visible") or state_info.get("disabled") or state_info.get("checked"):
+                            continue
+                        try:
+                            box.scroll_into_view_if_needed(timeout=2000)
+                        except Exception:
+                            pass
+                        try:
+                            box.click(timeout=3000)
+                        except Exception:
+                            box.click(force=True, timeout=3000)
+                        time.sleep(0.15)
+                        still_unchecked = scope.evaluate(
+                            """(el) => {
+                                const aria = (el.getAttribute('aria-checked') || '').toLowerCase();
+                                const dstate = (el.getAttribute('data-state') || '').toLowerCase();
+                                return aria !== 'true' && dstate !== 'checked';
+                            }""",
+                            box,
+                        )
+                        if still_unchecked:
+                            try:
+                                scope.evaluate(
+                                    """(el) => {
+                                        const lbl = el.closest('label') || (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null);
+                                        if (lbl) { lbl.click(); return; }
+                                        el.click();
+                                    }""",
+                                    box,
+                                )
+                                time.sleep(0.15)
+                            except Exception:
+                                pass
+                        checked_now += 1
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+            try:
+                for chk in scope.query_selector_all("input[type='checkbox']"):
+                    try:
+                        skip_native = scope.evaluate(
+                            """(el) => {
+                                if (el.closest('nav, aside, header, footer, [role="navigation"], [class*="chat" i], [id*="chat" i]')) {
+                                    return true;
+                                }
+                                if (el.closest('[role="checkbox"]')) return true;
+                                const p = el.parentElement;
+                                if (p && p.querySelector('[role="checkbox"]')) return true;
+                                return false;
+                            }""",
+                            chk,
+                        )
+                        if skip_native or chk.is_checked():
+                            continue
+                        if chk.is_visible():
+                            try:
+                                chk.check(force=True, timeout=3000)
+                            except Exception:
+                                chk.click(force=True, timeout=3000)
+                            checked_now += 1
+                        else:
+                            if (chk.get_attribute("aria-hidden") or "").lower() == "true":
+                                continue
+                            clicked_lbl = scope.evaluate(
+                                """(el) => {
+                                    const lbl = el.closest('label') || (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null);
+                                    if (!lbl) return false;
+                                    const rect = lbl.getBoundingClientRect();
+                                    if (rect.width <= 0 || rect.height <= 0) return false;
+                                    lbl.click();
+                                    return true;
+                                }""",
+                                chk,
+                            )
+                            if clicked_lbl:
+                                checked_now += 1
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+        return checked_now
+
+    @staticmethod
     def _click_wizard_button(page, labels: tuple[str, ...]) -> str | None:
         for scope in EpicRegionAutomation._all_scopes(page):
             for label in labels:
@@ -4734,6 +4852,8 @@ class EpicRegionAutomation:
                         const els = Array.from(document.querySelectorAll('button, a[role="button"], input[type="submit"], a.btn, a[href*="wizards/w3"]'));
                         for (const el of els) {
                             if (el.closest('nav, aside, header, footer, [role="navigation"]')) continue;
+                            const role = (el.getAttribute('role') || '').toLowerCase();
+                            if (role === 'checkbox' || role === 'switch') continue;
                             if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
                             const rect = el.getBoundingClientRect();
                             if (rect.width <= 0 || rect.height <= 0) continue;
@@ -4971,6 +5091,7 @@ class EpicRegionAutomation:
                     if not is_loading and any(k in body_now for k in (
                         "send a code", "send code", "contacting us from", "6 months", "vpn", "sign in",
                         "отправить код", "код безопасности", "email verification",
+                        "epic rewards", "will be lost", "will be forfeited", "change country",
                     )):
                         break
                     time.sleep(1.0)
@@ -5103,13 +5224,10 @@ class EpicRegionAutomation:
                                     )
                             balance_already_confirmed = True
 
-                    for scope in self._all_scopes(page):
-                        try:
-                            for chk in scope.query_selector_all("input[type='checkbox']"):
-                                if chk.is_visible() and not chk.is_checked():
-                                    chk.check(force=True)
-                        except Exception:
-                            pass
+                    checked_cnt = self._check_wizard_checkboxes(page)
+                    if checked_cnt > 0:
+                        _log_event("epic_wizard_checkbox_checked", login=self.login, step=wiz_step, count=checked_cnt)
+                        time.sleep(0.4)
 
                     self._notify(f"Шаг {wiz_step}: инициация смены региона на {self.country_code}...")
                     clicked_label = self._click_wizard_button(page, (
@@ -5147,11 +5265,18 @@ class EpicRegionAutomation:
                             break
                         continue
 
+                    prev_clean_low = clean_low
                     step_deadline = time.monotonic() + 18.0
                     while time.monotonic() < step_deadline:
                         if self._has_security_code_input(page):
                             got_code_input = True
                             break
+                        if not sent_code_clicked:
+                            now_low = (self._get_clean_content_text(page) or "").lower()
+                            if now_low and now_low != prev_clean_low and any(
+                                kw in now_low for kw in ("send a code", "send code", "отправить код", "contacting us from")
+                            ):
+                                break
                         time.sleep(0.8)
                     if got_code_input:
                         break
@@ -6558,7 +6683,7 @@ def _tg_edit(chat_id, message_id, text: str, reply_markup=None) -> None:
         logger.debug(f"[{NAME}] TG edit fallback to send: {e}")
         _tg_send(chat_id, text, reply_markup)
 
-def _notify_tg(text: str, ntype: str = "order") -> None:
+def _notify_tg(text: str, ntype: str = "order", reply_markup=None) -> None:
     cfg = _load_config()
     if ntype == "order" and not cfg.get("notify_tg_orders", True):
         return
@@ -6577,7 +6702,7 @@ def _notify_tg(text: str, ntype: str = "order") -> None:
         return
     for cid in targets:
         try:
-            _tg_send(cid, text)
+            _tg_send(cid, text, reply_markup=reply_markup)
         except Exception:
             pass
 
@@ -6633,16 +6758,34 @@ def _open_info(chat_id, message_id=None):
     _waiting.pop(chat_id, None)
     _tg_edit(chat_id, message_id, _info_text(), _info_kb()) if message_id else _tg_send(chat_id, _info_text(), _info_kb())
 
+_stop_update_watcher = threading.Event()
+_wake_update_watcher = threading.Event()
+_update_check_lock = threading.Lock()
+_auto_updated_version = ""
+_notified_update_version = ""
+_last_update_check_ts = 0.0
+_UPDATE_CHECK_INTERVAL_SEC = 1800.0
+
 def _update_menu_text():
+    cfg = _load_config()
+    auto_upd = bool(cfg.get("auto_update_enabled", False))
+    notify_upd = bool(cfg.get("notify_new_version", False))
     return (
         f"⬆️ <b>Обновление {NAME}</b>\n\n"
-        f"Текущая версия: <b>{VERSION}</b>"
+        f"Текущая версия: <b>v{VERSION}</b>\n"
+        f"• Автообновление: <b>{'🟢 ВКЛ' if auto_upd else '🔴 ВЫКЛ'}</b>\n"
+        f"• Уведомления о новых версиях: <b>{'🟢 ВКЛ' if notify_upd else '🔴 ВЫКЛ'}</b>"
     )
 
 def _update_menu_kb():
+    cfg = _load_config()
+    auto_upd = bool(cfg.get("auto_update_enabled", False))
+    notify_upd = bool(cfg.get("notify_new_version", False))
     return _make_kb([
         [("📥 Обновить локально", "erc_update_local")],
         [("🌐 Обновить онлайн", "erc_update_online")],
+        [(f"🔄 Автообновление: {'🟢 ВКЛ' if auto_upd else '🔴 ВЫКЛ'}", "erc_tgl_auto_update")],
+        [(f"🔔 Уведомление об обновлениях: {'🟢 ВКЛ' if notify_upd else '🔴 ВЫКЛ'}", "erc_tgl_update_notify")],
         [("◀️ Назад", "erc_home")],
     ])
 
@@ -6655,30 +6798,166 @@ def _plugin_version_key(value):
     nums.extend([0] * (4 - len(nums)))
     return tuple(nums[:4])
 
-def _online_update_worker(chat_id, message_id=None):
-    _tg_edit(chat_id, message_id, "⏳ <b>Проверка обновлений на GitHub...</b>", _make_kb([[("◀️ Назад", "erc_update_menu")]]))
+def _trigger_cardinal_restart(chat_id, message_id=None):
+    if message_id:
+        try:
+            _tg_edit(chat_id, message_id, "🔄 <b>Перезапускаю FunPay Cardinal...</b>", None)
+        except Exception:
+            pass
+    else:
+        _tg_send(chat_id, "🔄 <b>Перезапускаю FunPay Cardinal...</b>")
+
+    def _do_restart():
+        time.sleep(1.0)
+        try:
+            from Utils import cardinal_tools
+            cardinal_tools.restart_program()
+            return
+        except Exception:
+            pass
+        try:
+            tg = getattr(cardinal_instance, "telegram", None)
+            if tg and hasattr(tg, "restart_cardinal"):
+                fake_msg = SimpleNamespace(chat=SimpleNamespace(id=int(chat_id)))
+                tg.restart_cardinal(fake_msg)
+                return
+        except Exception:
+            pass
+        try:
+            os.execl(sys.executable, sys.executable, *sys.argv)
+        except Exception as e:
+            logger.error(f"[{NAME}] Ошибка перезапуска Cardinal: {e}")
+
+    threading.Thread(target=_do_restart, daemon=True, name="ERC_Restart").start()
+
+def _fetch_remote_plugin_source() -> tuple[str | None, str | None, str | None]:
+    resp = requests.get(GITHUB_UPDATE_URL, timeout=15)
+    if resp.status_code != 200 or not resp.content:
+        return None, None, f"код {resp.status_code}"
+    source = resp.text
+    m = re.search(r'(?m)^\s*VERSION\s*=\s*["\']([^"\']+)["\']', source)
+    if not m:
+        return None, None, "в файле на GitHub не найдено поле VERSION"
+    remote_version = m.group(1).strip()
     try:
-        resp = requests.get(GITHUB_UPDATE_URL, timeout=15)
-        if resp.status_code != 200 or not resp.content:
-            _tg_edit(chat_id, message_id, f"⚠️ Не удалось загрузить обновление с GitHub (код {resp.status_code}).\nРепозиторий: {GITHUB_URL}", _make_kb([[("◀️ Назад", "erc_update_menu")]]))
-            return
-        source = resp.text
-        m = re.search(r'(?m)^\s*VERSION\s*=\s*["\']([^"\']+)["\']', source)
-        if not m:
-            _tg_edit(chat_id, message_id, "❌ В файле на GitHub не найдено поле VERSION.", _make_kb([[("◀️ Назад", "erc_update_menu")]]))
-            return
-        remote_version = m.group(1).strip()
-        if _plugin_version_key(remote_version) <= _plugin_version_key(VERSION):
-            _tg_edit(chat_id, message_id, f"✅ <b>У вас уже установлена актуальная версия {VERSION}.</b>", _make_kb([[("◀️ Назад", "erc_update_menu")]]))
-            return
-        plugin_file = os.path.abspath(__file__)
-        stamp = time.strftime('%Y%m%d-%H%M%S')
-        backup_file = plugin_file + f'.pre-online-update.{stamp}.bak'
-        shutil.copy2(plugin_file, backup_file)
+        compile(source, "ERC-Plugin.py", "exec")
+    except Exception as e:
+        return None, None, f"ошибка синтаксиса в файле обновления: {e}"
+    return source, remote_version, None
+
+def _install_plugin_source(source: str, prefix: str = "pre-online-update") -> str:
+    plugin_file = os.path.abspath(__file__)
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    backup_file = plugin_file + f'.{prefix}.{stamp}.bak'
+    shutil.copy2(plugin_file, backup_file)
+    tmp_file = plugin_file + f'.tmp.{stamp}'
+    try:
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            f.write(source)
+        os.replace(tmp_file, plugin_file)
+    except Exception:
+        try:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
+        except Exception:
+            pass
         with open(plugin_file, "w", encoding="utf-8") as f:
             f.write(source)
-        text = f"✅ <b>Онлайн-обновление установлено: v{remote_version}!</b>\n\nРезервная копия: <code>{os.path.basename(backup_file)}</code>.\nВыполните <code>/restart</code> для применения."
-        _tg_edit(chat_id, message_id, text, _make_kb([[("◀️ В меню", "erc_home")]]))
+    return backup_file
+
+def _check_github_update_once() -> None:
+    global _auto_updated_version, _notified_update_version, _last_update_check_ts
+    cfg = _load_config()
+    auto_upd = bool(cfg.get("auto_update_enabled", False))
+    notify_upd = bool(cfg.get("notify_new_version", False))
+    if not auto_upd and not notify_upd:
+        return
+    if not bot_instance:
+        return
+    if not _update_check_lock.acquire(blocking=False):
+        return
+    try:
+        _last_update_check_ts = time.monotonic()
+        source, remote_version, err = _fetch_remote_plugin_source()
+        if err or not source or not remote_version:
+            logger.debug(f"[{NAME}] Проверка обновлений пропущена: {err}")
+            return
+        if _plugin_version_key(remote_version) <= _plugin_version_key(VERSION):
+            return
+        if auto_upd:
+            if _auto_updated_version == remote_version:
+                return
+            backup_file = _install_plugin_source(source, prefix="pre-auto-update")
+            _auto_updated_version = remote_version
+            _notified_update_version = remote_version
+            _log_event("auto_update_installed", from_ver=VERSION, to_ver=remote_version, backup=os.path.basename(backup_file))
+            text = (
+                f"⬆️ <b>Вышло новое обновление {NAME} v{remote_version}</b>\n\n"
+                f"Обновление установлено автоматически (была <b>v{VERSION}</b>).\n"
+                f"Напишите /restart или нажмите кнопку ниже, чтобы применить обновление."
+            )
+            kb = _make_kb([[("🔄 /restart", "erc_restart_cardinal")]])
+            _notify_tg(text, ntype="update", reply_markup=kb)
+        elif notify_upd:
+            if _notified_update_version == remote_version:
+                return
+            _notified_update_version = remote_version
+            _log_event("update_available_notified", current_ver=VERSION, remote_ver=remote_version)
+            text = (
+                f"🔔 <b>Вышло новое обновление {NAME} v{remote_version}</b>\n\n"
+                f"Текущая версия: <b>v{VERSION}</b>\n"
+                f"Нажмите кнопку ниже, чтобы установить обновление."
+            )
+            kb = _make_kb([[("🌐 Обновить сейчас", "erc_update_online")]])
+            _notify_tg(text, ntype="update", reply_markup=kb)
+    except Exception as e:
+        logger.debug(f"[{NAME}] Ошибка фоновой проверки обновлений: {e}")
+    finally:
+        _update_check_lock.release()
+
+def _update_watcher_loop():
+    for _ in range(20):
+        if _stop_update_watcher.is_set():
+            return
+        if _wake_update_watcher.is_set():
+            break
+        time.sleep(1.0)
+    while not _stop_update_watcher.is_set():
+        _wake_update_watcher.clear()
+        try:
+            _check_github_update_once()
+        except Exception as e:
+            logger.debug(f"[{NAME}] Ошибка цикла автообновления: {e}")
+        wait_deadline = time.monotonic() + _UPDATE_CHECK_INTERVAL_SEC
+        while not _stop_update_watcher.is_set() and time.monotonic() < wait_deadline:
+            if _wake_update_watcher.wait(timeout=2.0):
+                _wake_update_watcher.clear()
+                if (time.monotonic() - _last_update_check_ts) >= 20.0:
+                    break
+
+def _online_update_worker(chat_id, message_id=None):
+    global _auto_updated_version, _notified_update_version
+    _tg_edit(chat_id, message_id, "⏳ <b>Проверка обновлений на GitHub...</b>", _make_kb([[("◀️ Назад", "erc_update_menu")]]))
+    try:
+        source, remote_version, err = _fetch_remote_plugin_source()
+        if err or not source or not remote_version:
+            _tg_edit(chat_id, message_id, f"⚠️ Не удалось загрузить обновление с GitHub ({err}).\nРепозиторий: {GITHUB_URL}", _make_kb([[("◀️ Назад", "erc_update_menu")]]))
+            return
+        if _plugin_version_key(remote_version) <= _plugin_version_key(VERSION):
+            _tg_edit(chat_id, message_id, f"✅ <b>У вас уже установлена актуальная версия v{VERSION}.</b>", _make_kb([[("◀️ Назад", "erc_update_menu")]]))
+            return
+        backup_file = _install_plugin_source(source, prefix="pre-online-update")
+        _auto_updated_version = remote_version
+        _notified_update_version = remote_version
+        text = (
+            f"✅ <b>Онлайн-обновление установлено: v{remote_version}!</b>\n\n"
+            f"Резервная копия: <code>{os.path.basename(backup_file)}</code>\n"
+            f"Напишите /restart или нажмите кнопку ниже для применения."
+        )
+        _tg_edit(chat_id, message_id, text, _make_kb([
+            [("🔄 /restart", "erc_restart_cardinal")],
+            [("◀️ В меню", "erc_home")],
+        ]))
     except Exception as e:
         _tg_edit(chat_id, message_id, f"❌ Ошибка обновления: {e}", _make_kb([[("◀️ Назад", "erc_update_menu")]]))
 
@@ -7524,6 +7803,22 @@ def _cb_router_inner(call):
         _tg_edit(chat_id, mid, text, _make_kb([[("❌ Отмена", "erc_update_menu")]]))
     elif data == "erc_update_online":
         threading.Thread(target=_online_update_worker, args=(chat_id, mid), daemon=True).start()
+    elif data == "erc_tgl_auto_update":
+        new_val = not bool(cfg.get("auto_update_enabled", False))
+        cfg["auto_update_enabled"] = new_val
+        _save_config(cfg)
+        if new_val:
+            _wake_update_watcher.set()
+        _open_update_menu(chat_id, mid)
+    elif data == "erc_tgl_update_notify":
+        new_val = not bool(cfg.get("notify_new_version", False))
+        cfg["notify_new_version"] = new_val
+        _save_config(cfg)
+        if new_val:
+            _wake_update_watcher.set()
+        _open_update_menu(chat_id, mid)
+    elif data == "erc_restart_cardinal":
+        _trigger_cardinal_restart(chat_id, mid)
     elif data == "erc_delete_ask":
         text = (
             f"⚠️ <b>Удаление {NAME}</b>\n\n"
@@ -7909,7 +8204,16 @@ def _handle_waiting_message_inner(message):
                 shutil.copy2(plugin_file, backup_file)
                 with open(plugin_file, "w", encoding="utf-8") as f:
                     f.write(source)
-                _tg_send(cid, f"✅ <b>Локальное обновление установлено: v{new_ver}!</b>\n\nРезервная копия: <code>{os.path.basename(backup_file)}</code>\nВыполните <code>/restart</code> для применения.", _make_kb([[("◀️ В меню", "erc_home")]]))
+                _tg_send(
+                    cid,
+                    f"✅ <b>Локальное обновление установлено: v{new_ver}!</b>\n\n"
+                    f"Резервная копия: <code>{os.path.basename(backup_file)}</code>\n"
+                    f"Напишите /restart или нажмите кнопку ниже для применения.",
+                    _make_kb([
+                        [("🔄 /restart", "erc_restart_cardinal")],
+                        [("◀️ В меню", "erc_home")],
+                    ]),
+                )
                 return
             except Exception as e:
                 _tg_send(cid, f"❌ Ошибка проверки/установки файла плагина: {e}")
@@ -8137,6 +8441,13 @@ def init_cardinal(cardinal, *args):
     except Exception as e:
         logger.warning(f"[{NAME}] Ошибка запуска таймера: {e}")
 
+    try:
+        _stop_update_watcher.clear()
+        _wake_update_watcher.clear()
+        threading.Thread(target=_update_watcher_loop, daemon=True, name="ERC_UpdateWatcher").start()
+    except Exception as e:
+        logger.warning(f"[{NAME}] Ошибка запуска проверки обновлений: {e}")
+
     def _startup_playwright_guard():
         ok = _ensure_playwright_ready(force=False)
         if not ok:
@@ -8262,6 +8573,8 @@ def order_status_changed_handler(cardinal, event, *args):
 
 def on_delete(cardinal, *args, **kwargs):
     _stop_inactivity_watcher.set()
+    _stop_update_watcher.set()
+    _wake_update_watcher.set()
     with _sessions_lock:
         for sess in list(_active_sessions):
             sess["canceled"] = True
